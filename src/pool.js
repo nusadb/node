@@ -1,11 +1,12 @@
 'use strict';
 
 const { Connection } = require('./connection');
+const { readOptions } = require('./url');
 
 /** A bounded async connection pool. */
 class Pool {
   constructor(options = {}) {
-    const { maxSize = 10, ...connOptions } = options;
+    const { maxSize = 10, ...connOptions } = readOptions(options);
     this._max = Math.max(1, maxSize);
     this._options = connOptions;
     this._idle = [];
@@ -67,6 +68,7 @@ class Pool {
    */
   release(conn) {
     if (!this._used.delete(conn)) return;
+    conn.removeAllListeners();
     if (conn.isOpen && !this._closed && conn._needsReset) {
       conn._reset().then(() => this._put(conn), () => this._drop(conn));
     } else {
@@ -102,6 +104,16 @@ class Pool {
     } finally {
       this.release(conn);
     }
+  }
+
+  /** Run one statement on a connection of the pool; the arguments are Connection.query()'s. */
+  query(sql, params, options) {
+    return this.withConnection((conn) => conn.query(sql, params, options));
+  }
+
+  /** Run `work(connection)` in a transaction on a connection of its own; see Connection.transaction(). */
+  transaction(work, options) {
+    return this.withConnection((conn) => conn.transaction(work, options));
   }
 
   /** Close the idle connections and refuse new work. A connection still in use is closed when it is

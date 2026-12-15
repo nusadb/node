@@ -5,7 +5,7 @@ const { Pool } = require('./pool');
 
 /**
  * Open a connection to a NusaDB server.
- * @param {object} options host, port, user, database, password, tls
+ * @param {string|object} options a nusadb:// URL, or an object: url, host, port, user, database, password, tls, ...
  * @returns {Promise<Connection>}
  */
 function connect(options) {
