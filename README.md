@@ -32,6 +32,37 @@ const { connect } = require('nusadb');
 })();
 ```
 
+### Connection options
+
+`connect()` and `Pool` take an object, a URL, or an object with a `url` whose other fields win:
+
+```js
+await connect('nusadb://user:password@127.0.0.1:5678/nusadb?connectTimeout=5000');
+await connect({ url: process.env.DATABASE_URL, rowMode: 'object' });
+```
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `host`, `port`, `user`, `password`, `database` | `127.0.0.1`, `5678`, ... | where and as whom |
+| `tls` | none | options for `tls.connect`; in a URL `true`, `false` or `skip-verify` (encrypts without checking the certificate, for development) |
+| `autocommit` | `true` | see [Transactions](#transactions) |
+| `connectTimeout` | `0` | milliseconds to connect and authenticate; past it `ETIMEDOUT` |
+| `queryTimeout` | `0` | milliseconds a statement may run; past it, it is cancelled and rejects with `ETIMEDOUT` |
+| `rowMode` | `'array'` | `'object'` returns rows keyed by column name |
+| `onNotice` | none | called with each notice the server sends |
+
+A URL takes `tls`, `autocommit`, `connectTimeout`, `queryTimeout` and `rowMode` as parameters and refuses
+any other. A timeout of `0` sets no limit.
+
+### Rows as objects
+
+```js
+const { rows } = await conn.query('SELECT id, name FROM t', null, { rowMode: 'object' });
+rows[0].name; // 'alice'
+```
+
+Of two columns with the same name the last is kept, so give them aliases.
+
 ### Column types
 
 `query()` returns `columnTypes`
@@ -49,12 +80,16 @@ conventions:
 | `FLOAT` | `number` |
 | `DATE` / `TIMESTAMP` / `TIMESTAMPTZ` | `Date` |
 | `JSON` | parsed object |
-| `ARRAY` | `Array` (elements stay strings — the wire array tag carries no element type) |
+| `ARRAY` | `Array`, its elements decoded by their own type |
 | `BYTEA` | `Buffer` (and a `Buffer` parameter binds as the `\x<hex>` form the server coerces into BYTEA) |
 | `NUMERIC` / `UUID` / `TIME` / `TIMETZ` / `INTERVAL` / `TEXT` | `string` (no lossless native JS type) |
 
 A value that does not parse as its tag falls back to the raw string, so an unexpected wire form
 never throws mid-decode. Against a 1.0 (untyped) server every column stays a string.
+
+`fields` tells more about each column: `name`, `type`, `elementType` (of an array), `precision` and
+`scale` (of a `NUMERIC`), `length`, `nullable`, `identity` and `source` (the schema, table and column it
+reads). What the server does not tell is `null`.
 
 TypeScript typings ship in `src/index.d.ts`:
 
@@ -97,13 +132,41 @@ result of every statement. Parameters work with a single statement only.
 const stmt = await conn.prepare('INSERT INTO t VALUES ($1, $2)');
 await stmt.execute([1, 'a']);
 await stmt.execute([2, 'b']);
+await stmt.close(); // frees it on the server
 ```
+
+### Large results
+
+`stream()` fetches the rows in batches, so the driver never holds the whole result:
+
+```js
+for await (const row of conn.stream('SELECT * FROM big', [], { batchSize: 500 })) {
+  // ...
+}
+```
+
+The connection runs nothing else until the loop ends; leaving it early with `break` is fine. Another
+statement called on it meanwhile rejects, so use a second connection inside the loop. `queryTimeout`
+does not apply to a stream.
+
+### Cancelling a statement
+
+```js
+await conn.query(sql, params, { timeout: 2000 });                // rejects with ETIMEDOUT
+await conn.query(sql, params, { signal: abortController.signal }); // rejects when aborted
+await conn.cancel();                                             // the running one rejects with 57014
+```
+
+The server stops the statement, and the connection stays usable. Inside a transaction a cancelled
+statement fails the transaction, as any error does. When the server does not react within five
+seconds, the connection is closed.
 
 ### Batch (bulk insert/update)
 
 `conn.executeMany(sql, paramSets)` runs one statement once per parameter set, reusing a single
 prepared statement. It returns `{ rowCount, counts }` (`counts[i]` is the i-th set's affected-row
-count). The wire protocol has no batch pipeline, so this is N round-trips, not one.
+count). The sets are sent in batches without waiting for each answer. The first set that fails
+rejects, and the ones after it do not run; run it inside `transaction()` for all or nothing.
 
 ```js
 const { rowCount } = await conn.executeMany('INSERT INTO t VALUES ($1, $2)', [
@@ -125,6 +188,10 @@ const loaded = await conn.copyIn('COPY t (id, name) FROM STDIN', '1\talice\n2\t\
 
 // Bulk export: resolves to { rowCount, data } (data is a Buffer).
 const { rowCount, data } = await conn.copyOut('COPY t TO STDOUT');
+
+// Large loads and exports: from and to streams, at the pace of the slower side.
+await conn.copyIn('COPY t FROM STDIN', fs.createReadStream('t.tsv'));
+await conn.copyOut('COPY t TO STDOUT', fs.createWriteStream('t.tsv')); // left open: end it yourself
 ```
 
 A `COPY` the server refuses (bad SQL, an RLS-protected table) rejects; the connection stays usable.
@@ -135,16 +202,24 @@ A `COPY` the server refuses (bad SQL, an RLS-protected table) rejects; the conne
 const { Pool } = require('nusadb');
 const pool = new Pool({ maxSize: 10, port: 5678, user: 'nusa-root', database: 'nusadb' });
 await pool.withConnection((c) => c.query('SELECT 1'));
+await pool.query('SELECT 1');                 // the same, for one statement
+await pool.transaction(async (tx) => { /* ... */ });
 ```
 
 A released connection is cleared before the next user gets it: an open transaction is rolled back,
 and `SET` values and `LISTEN` subscriptions are dropped. A connection that was lost is replaced.
 
-### Connection timeout
+### Notices
 
-`connectTimeout` (milliseconds) limits how long `connect()` waits for the server to accept and
-authenticate the connection; it then rejects with the code `ETIMEDOUT`. The default, `0`, waits
-without a limit.
+What the server has to say besides a result, such as a procedure's `RAISE NOTICE`, arrives as
+`{ severity, code, message }`:
+
+```js
+conn.on('notice', (notice) => console.log(notice.severity, notice.message));
+```
+
+A pool removes the listeners of a released connection; give it `onNotice` to hear them all. A
+connection also emits `close` with the reason when it ends.
 
 ### Authentication & TLS
 
@@ -153,6 +228,18 @@ SCRAM-SHA-256 and verifies the server signature (mutual auth). Pass `tls` (optio
 forwarded to `tls.connect`) for an implicit TLS 1.3 connection.
 
 ## Transactions
+
+`transaction()` commits when the work resolves and rolls back when it rejects:
+
+```js
+await conn.transaction(async (tx) => {
+  await tx.query('UPDATE account SET balance = balance - 10 WHERE id = 1');
+  await tx.query('UPDATE account SET balance = balance + 10 WHERE id = 2');
+}, { isolation: 'serializable' }); // also: readOnly: true
+```
+
+Every statement called on the connection meanwhile belongs to the transaction, so concurrent work
+needs `pool.transaction()`.
 
 By default the connection is in **autocommit** mode: the server runs each statement
 on its own implicit transaction. Pass `autocommit: false` for the standard
@@ -194,6 +281,12 @@ await conn.listen('orders');
 const note = await conn.poll(5000); // -> { pid, channel, payload }, or null on timeout
 console.log(note.channel, note.payload);
 await conn.unlisten('orders');
+```
+
+Or listen for the event, which then takes the place of `poll()` and `notifications()`:
+
+```js
+conn.on('notification', ({ channel, payload }) => { /* ... */ });
 ```
 
 ## Tests

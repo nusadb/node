@@ -11,7 +11,12 @@ const { spawn, execFileSync } = require('child_process');
 
 const { connect } = require('../src/index');
 
+// A self-signed certificate for `localhost`, for tests only.
+const DATA = path.join(__dirname, 'data');
 const REPO_ROOT = path.resolve(__dirname, '..', '..', '..');
+
+/** The client's side of a server started with `tls`. */
+const TLS = { ca: fs.readFileSync(path.join(DATA, 'localhost-cert.pem')), servername: 'localhost' };
 
 function serverBinary() {
   const bases = [];
@@ -57,8 +62,8 @@ function docker(...args) {
   return execFileSync('docker', args, { encoding: 'utf8' }).trim();
 }
 
-async function startContainer(image, serverArgs, credentials) {
-  const id = docker('run', '-d', '--rm', '-p', '127.0.0.1::5678', image,
+async function startContainer(image, serverArgs, credentials, certDir) {
+  const id = docker('run', '-d', '--rm', '-p', '127.0.0.1::5678', ...(certDir ? ['-v', `${DATA}:${certDir}:ro`] : []), image,
     '--listen', '0.0.0.0:5678', '--data-dir', '/var/lib/nusadb', ...serverArgs);
   const stop = () => docker('rm', '-f', id);
   try {
@@ -100,14 +105,20 @@ async function startBinary(serverArgs, credentials) {
   return { port, stop };
 }
 
-/** Start a server; `user` and `password`, when given, are the account it accepts. */
-function startServer({ user, password } = {}) {
+/** Start a server; `user` and `password`, when given, are the account it accepts, and `tls` makes it
+ * take TLS connections only. */
+function startServer({ user, password, tls } = {}) {
   const serverArgs = user ? ['--auth-user', `${user}:${password}`] : [];
   const credentials = user ? { user, password } : { user: 'u' };
   const image = process.env.NUSADB_TEST_IMAGE;
+  if (tls) {
+    const dir = image ? '/certs' : DATA;
+    serverArgs.push('--tls-cert', `${dir}/localhost-cert.pem`, '--tls-key', `${dir}/localhost-key.pem`);
+    credentials.tls = TLS;
+  }
   return image
-    ? startContainer(image, serverArgs, credentials)
+    ? startContainer(image, serverArgs, credentials, tls && '/certs')
     : startBinary(serverArgs, credentials);
 }
 
-module.exports = { startServer };
+module.exports = { startServer, TLS };
