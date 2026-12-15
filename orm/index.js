@@ -42,7 +42,7 @@ function decodeCell(value, typeName) {
       return value === 'true';
     case 'INT': {
       // NusaDB INT is 64-bit. A JS number is exact only within the safe-integer range; beyond it a
-      // Number would silently lose precision (R42-B.04), so return a lossless BigInt there. Typical
+      // Number would silently lose precision, so return a lossless BigInt there. Typical
       // ids/counts stay plain numbers; only genuinely 64-bit values become BigInt.
       const n = Number(value);
       return Number.isSafeInteger(n) ? n : BigInt(value);

@@ -41,7 +41,7 @@ async function run(name, fn) {
     assert.strictEqual(a.active, true);
   });
 
-  await run('64-bit INT decodes losslessly (R42-B.04)', async () => {
+  await run('64-bit INT decodes losslessly', async () => {
     // 2^53 + 1 is not representable as a JS number; it must come back as an exact BigInt.
     const big = 9007199254740993n;
     await orm.raw('CREATE TABLE big_int (id INT NOT NULL, n BIGINT NOT NULL)');
