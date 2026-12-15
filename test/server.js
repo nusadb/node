@@ -10,6 +10,7 @@ const net = require('net');
 const { spawn, execFileSync } = require('child_process');
 
 const { connect } = require('../src/index');
+const { createCertificate } = require('./certificate');
 
 const REPO_ROOT = path.resolve(__dirname, '..', '..', '..');
 
@@ -57,8 +58,8 @@ function docker(...args) {
   return execFileSync('docker', args, { encoding: 'utf8' }).trim();
 }
 
-async function startContainer(image, serverArgs, credentials) {
-  const id = docker('run', '-d', '--rm', '-p', '127.0.0.1::5678', image,
+async function startContainer(image, serverArgs, credentials, mounts) {
+  const id = docker('run', '-d', '--rm', '-p', '127.0.0.1::5678', ...mounts, image,
     '--listen', '0.0.0.0:5678', '--data-dir', '/var/lib/nusadb', ...serverArgs);
   const stop = () => docker('rm', '-f', id);
   try {
@@ -100,14 +101,32 @@ async function startBinary(serverArgs, credentials) {
   return { port, stop };
 }
 
-/** Start a server; `user` and `password`, when given, are the account it accepts. */
-function startServer({ user, password } = {}) {
+/** Start a server; `user` and `password`, when given, are the account it accepts, and `tls` makes it
+ * take TLS connections only, with the client's side of it in the result's `tls`. */
+async function startServer({ user, password, tls } = {}) {
   const serverArgs = user ? ['--auth-user', `${user}:${password}`] : [];
   const credentials = user ? { user, password } : { user: 'u' };
   const image = process.env.NUSADB_TEST_IMAGE;
-  return image
-    ? startContainer(image, serverArgs, credentials)
-    : startBinary(serverArgs, credentials);
+  const start = (mounts = []) => (image
+    ? startContainer(image, serverArgs, credentials, mounts)
+    : startBinary(serverArgs, credentials));
+  if (!tls) return start();
+
+  const certificate = createCertificate();
+  try {
+    const dir = image ? '/certs' : certificate.dir;
+    serverArgs.push('--tls-cert', `${dir}/cert.pem`, '--tls-key', `${dir}/key.pem`);
+    credentials.tls = { ca: fs.readFileSync(path.join(certificate.dir, 'cert.pem')), servername: 'localhost' };
+    const server = await start(['-v', `${certificate.dir}:/certs:ro`]);
+    const stop = () => {
+      server.stop();
+      certificate.remove();
+    };
+    return { ...server, stop, tls: credentials.tls };
+  } catch (err) {
+    certificate.remove();
+    throw err;
+  }
 }
 
 module.exports = { startServer };

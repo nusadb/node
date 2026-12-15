@@ -5,6 +5,7 @@
 
 const assert = require('assert');
 const net = require('net');
+const { Readable, Writable } = require('stream');
 
 const { connect, Pool, NusaError } = require('../src/index');
 const { startServer } = require('./server');
@@ -60,8 +61,8 @@ test('typed value decoding', async (server) => {
   assert.ok(d instanceof Date, 'DATE decodes to a Date');
   assert.ok(ts instanceof Date && ts.getTime() === new Date('2024-01-15T10:30:00').getTime());
   assert.deepStrictEqual(j, { k: 1 });
-  // An array decodes to a JS array; elements stay strings (the wire array tag carries no element type).
-  assert.deepStrictEqual(arr, ['1', '2', '3']);
+  // An array decodes to a JS array, its elements by their own type.
+  assert.deepStrictEqual(arr, [1, 2, 3]);
   await conn.close();
 });
 
@@ -409,7 +410,7 @@ test('array, object and big integer parameters', async (server) => {
   await conn.query('INSERT INTO node_arr VALUES ($1, $2, $3, $4, $5)', [2, [], [], [1, 'two'], 1n]);
   const res = await conn.query('SELECT a, t, j, b FROM node_arr ORDER BY id');
   assert.deepStrictEqual(res.rows, [
-    [['1', null, '3'], words, { k: [1, 'x'] }, 9007199254740993n],
+    [[1, null, 3], words, { k: [1, 'x'] }, 9007199254740993n],
     [[], [], [1, 'two'], 1],
   ]);
   // An object with a text form of its own, such as a decimal, binds as that text.
@@ -471,7 +472,6 @@ test('connectTimeout', async () => {
     { code: 'ETIMEDOUT' }
   );
   silent.close();
-  await assert.rejects(() => connect('nusadb://u@127.0.0.1/nusadb'), TypeError);
 });
 
 test('the pool hands over a clean session', async (server) => {
@@ -542,6 +542,297 @@ test('the pool frees its waiters', async (server) => {
   assert.deepStrictEqual(both.map((r) => r.reason.code), ['ECONNREFUSED', 'ECONNREFUSED']);
 });
 
+const SLOW = 'SELECT count(*) FROM generate_series(1, 3000) a, generate_series(1, 3000) b, '
+  + 'generate_series(1, 100) c';
+
+async function checkCancel(conn) {
+  const slow = assert.rejects(() => within(8000, conn.query(SLOW)), { code: '57014' });
+  await sleep(300);
+  await conn.cancel();
+  await slow;
+  assert.deepStrictEqual((await conn.query('SELECT 1')).rows, [[1]], 'the connection goes on');
+}
+
+test('cancel, timeout and abort signal', async (server) => {
+  const conn = await connect({ port: server.port, user: 'u' });
+  await checkCancel(conn);
+
+  // With nothing running there is nothing to cancel, and the next statement is left alone.
+  await conn.cancel();
+  assert.deepStrictEqual((await conn.query('SELECT 2')).rows, [[2]]);
+
+  await assert.rejects(() => within(8000, conn.query(SLOW, null, { timeout: 200 })), { code: 'ETIMEDOUT' });
+  const stmt = await conn.prepare(SLOW);
+  await assert.rejects(() => within(8000, stmt.execute([], { timeout: 200 })), { code: 'ETIMEDOUT' });
+
+  const abort = new AbortController();
+  setTimeout(() => abort.abort(), 200);
+  await assert.rejects(() => within(8000, conn.query(SLOW, null, { signal: abort.signal })), { name: 'AbortError' });
+  // Aborted before it starts: it never reaches the server.
+  await assert.rejects(() => conn.query('CREATE TABLE node_never (id INT)', null, { signal: abort.signal }));
+  await assert.rejects(() => conn.query('SELECT * FROM node_never'), { code: '42P01' });
+
+  // A limit that is not reached changes nothing, for this statement or the ones after it.
+  for (let i = 0; i < 20; i += 1) {
+    assert.deepStrictEqual((await conn.query('SELECT $1', [i], { timeout: 5000 })).rows, [[i]]);
+  }
+  await conn.close();
+
+  const limited = await connect({ port: server.port, user: 'u', queryTimeout: 200 });
+  await assert.rejects(() => within(8000, limited.query(SLOW)), { code: 'ETIMEDOUT' });
+  assert.deepStrictEqual((await limited.query('SELECT 1')).rows, [[1]]);
+  await limited.close();
+});
+
+test('timeouts close to a statement\'s end never hit the next one', async (server) => {
+  const conn = await connect({ port: server.port, user: 'u' });
+  for (let i = 0; i < 60; i += 1) {
+    await conn.query('SELECT count(*) FROM generate_series(1, 20000)', null, { timeout: 1 + (i % 12) })
+      .catch((err) => assert.strictEqual(err.code, 'ETIMEDOUT'));
+    assert.deepStrictEqual((await conn.query('SELECT 7')).rows, [[7]]);
+  }
+  await conn.close();
+});
+
+test('stream() reads a large result in batches', async (server) => {
+  const conn = await connect({ port: server.port, user: 'u' });
+  let sum = 0;
+  let rows = 0;
+  for await (const [n] of conn.stream('SELECT * FROM generate_series(1, 2500)', [], { batchSize: 100 })) {
+    rows += 1;
+    sum += n;
+  }
+  assert.deepStrictEqual([rows, sum], [2500, (2500 * 2501) / 2]);
+
+  // Parameters, objects, an exact multiple of the batch, and no rows at all.
+  const collect = async (stream) => {
+    const out = [];
+    for await (const row of stream) out.push(row);
+    return out;
+  };
+  assert.deepStrictEqual(
+    await collect(conn.stream('SELECT g AS n, $2 AS t FROM generate_series(1, $1) g', [4, '007'],
+      { batchSize: 2, rowMode: 'object' })).then((r) => r.map((x) => x.n)),
+    [1, 2, 3, 4]
+  );
+  assert.deepStrictEqual(await collect(conn.stream('SELECT 1 WHERE false')), []);
+
+  // Leaving early frees the connection; until then nothing else may run on it.
+  for await (const row of conn.stream('SELECT * FROM generate_series(1, 5000)', [], { batchSize: 10 })) {
+    assert.deepStrictEqual(row, [1]);
+    await assert.rejects(() => conn.query('SELECT 1'), /read the stream/);
+    break;
+  }
+  assert.deepStrictEqual((await conn.query('SELECT 3')).rows, [[3]]);
+
+  // An error, at once or after some rows, ends the stream and leaves the connection usable.
+  await assert.rejects(() => collect(conn.stream('SELECT nope')), { code: '42703' });
+  await assert.rejects(() => collect(conn.stream('SELECT 10 / (3 - g) FROM generate_series(1, 5) g', [], { batchSize: 1 })),
+    { code: '22012' });
+  await assert.rejects(() => collect(conn.stream('SELECT 1', [], { batchSize: 0 })), RangeError);
+  assert.deepStrictEqual((await conn.query('SELECT 4')).rows, [[4]]);
+  await conn.close();
+
+  // Inside a transaction the stream does not end it.
+  const tx = await connect({ port: server.port, user: 'u', autocommit: false });
+  await tx.query('CREATE TABLE node_stream_tx (id INT NOT NULL)');
+  await tx.query('INSERT INTO node_stream_tx VALUES (1), (2), (3)');
+  assert.strictEqual((await collect(tx.stream('SELECT id FROM node_stream_tx', [], { batchSize: 2 }))).length, 3);
+  await tx.rollback();
+  await assert.rejects(() => tx.query('SELECT * FROM node_stream_tx'), { code: '42P01' });
+  await tx.close();
+});
+
+test('notices reach the listener and the option', async (server) => {
+  const seen = [];
+  const heard = [];
+  const conn = await connect({ port: server.port, user: 'u', onNotice: (n) => seen.push(n) });
+  conn.on('notice', (n) => heard.push(n));
+  await conn.query('DROP TABLE IF EXISTS node_no_such_table');
+  await conn.query('CREATE TABLE node_notice (id INT)');
+  await conn.query('CREATE TABLE IF NOT EXISTS node_notice (id INT)');
+  await sleep(50);
+  assert.strictEqual(seen.length, 2);
+  assert.deepStrictEqual(heard, seen);
+  assert.strictEqual(seen[0].severity, 'NOTICE');
+  assert.strictEqual(seen[1].code, '42P07');
+  assert.match(seen[1].message, /node_notice/);
+  await conn.close();
+});
+
+test('notification and close events', async (server) => {
+  const conn = await connect({ port: server.port, user: 'u' });
+  const got = new Promise((resolve) => conn.once('notification', resolve));
+  await conn.listen('node_event');
+  await conn.notify('node_event', 'hi');
+  assert.strictEqual((await within(5000, got)).payload, 'hi');
+  const closed = new Promise((resolve) => conn.once('close', resolve));
+  await conn.close();
+  assert.ok((await within(5000, closed)) instanceof Error);
+});
+
+test('column metadata', async (server) => {
+  const conn = await connect({ port: server.port, user: 'u' });
+  await conn.query('CREATE TABLE node_meta (id INT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, '
+    + 'n NUMERIC(10,2), v VARCHAR(20), a INT[], ip INET, t TEXT)');
+  const { fields, columnTypes } = await conn.query('SELECT id, n, v, a, ip, t, 1 + 1 AS two FROM node_meta');
+  const [id, n, v, a, ip, t, two] = fields;
+  assert.deepStrictEqual(columnTypes, ['INT', 'NUMERIC', 'TEXT', 'ARRAY', 'INET', 'TEXT', 'INT']);
+  assert.deepStrictEqual([id.nullable, id.identity, id.source],
+    [false, true, { schema: 'public', table: 'node_meta', column: 'id' }]);
+  assert.deepStrictEqual([n.precision, n.scale, n.length, n.nullable, n.identity], [10, 2, null, true, false]);
+  assert.strictEqual(v.length, 20);
+  assert.strictEqual(a.elementType, 'INT');
+  assert.strictEqual(ip.type, 'INET');
+  assert.strictEqual(t.length, null);
+  assert.deepStrictEqual([two.name, two.nullable, two.identity, two.source], ['two', null, null, null]);
+  await conn.close();
+});
+
+test('array elements decode by their type', async (server) => {
+  const conn = await connect({ port: server.port, user: 'u' });
+  const value = async (sql) => (await conn.query(`SELECT ${sql} AS v`)).rows[0][0];
+  assert.deepStrictEqual(await value('ARRAY[true, NULL, false]'), [true, null, false]);
+  assert.deepStrictEqual(await value('ARRAY[[1, 2], [3, 4]]'), [[1, 2], [3, 4]]);
+  assert.deepStrictEqual(await value("ARRAY['1', 'a,b']"), ['1', 'a,b']);
+  assert.deepStrictEqual(await value('ARRAY[1.5::FLOAT]'), [1.5]);
+  assert.deepStrictEqual(await value("ARRAY[TIMESTAMPTZ '2026-01-02 03:04:05+00']"), [new Date('2026-01-02T03:04:05Z')]);
+  await conn.close();
+});
+
+test('rows as objects', async (server) => {
+  const conn = await connect({ port: server.port, user: 'u', rowMode: 'object' });
+  assert.deepStrictEqual((await conn.query("SELECT 1 AS a, 'x' AS b")).rows, [{ a: 1, b: 'x' }]);
+  assert.deepStrictEqual((await conn.query('SELECT 1 AS a', null, { rowMode: 'array' })).rows, [[1]]);
+  const stmt = await conn.prepare('SELECT $1 + 1 AS n');
+  assert.deepStrictEqual((await stmt.execute([1])).rows, [{ n: 2 }]);
+  await assert.rejects(() => conn.query('SELECT 1', null, { rowMode: 'map' }), TypeError);
+  await conn.close();
+});
+
+test('a prepared statement can be closed', async (server) => {
+  const conn = await connect({ port: server.port, user: 'u' });
+  const stmt = await conn.prepare('SELECT $1 + 1');
+  assert.deepStrictEqual((await stmt.execute([1])).rows, [[2]]);
+  await stmt.close();
+  await stmt.close();
+  await assert.rejects(() => stmt.execute([1]), /closed/);
+  assert.deepStrictEqual((await conn.query('SELECT 1')).rows, [[1]]);
+  await conn.close();
+});
+
+test('executeMany sends many sets and stops at the first failure', async (server) => {
+  const conn = await connect({ port: server.port, user: 'u' });
+  await conn.query('CREATE TABLE node_many (id INT PRIMARY KEY, t TEXT)');
+  const sets = Array.from({ length: 1201 }, (_, i) => [i, `0${i}`]);
+  const { rowCount, counts } = await conn.executeMany('INSERT INTO node_many VALUES ($1, $2)', sets);
+  assert.deepStrictEqual([rowCount, counts.length], [1201, 1201]);
+  assert.deepStrictEqual((await conn.query('SELECT t FROM node_many WHERE id = 1200')).rows, [['01200']]);
+
+  const failing = [[5000, 'a'], [5001, 'b'], [5000, 'again'], [5002, 'c']];
+  await assert.rejects(() => conn.executeMany('INSERT INTO node_many VALUES ($1, $2)', failing), { code: '23505' });
+  assert.deepStrictEqual((await conn.query('SELECT id FROM node_many WHERE id >= 5000 ORDER BY id')).rows,
+    [[5000], [5001]]);
+  // All or nothing inside a transaction.
+  const again = [[6000, 'a'], [6000, 'b']];
+  await assert.rejects(() => conn.transaction((tx) => tx.executeMany('INSERT INTO node_many VALUES ($1, $2)', again)),
+    { code: '23505' });
+  assert.deepStrictEqual((await conn.query('SELECT count(*) FROM node_many WHERE id = 6000')).rows, [[0]]);
+  await conn.close();
+});
+
+test('transaction() commits, rolls back and takes options', async (server) => {
+  const conn = await connect({ port: server.port, user: 'u' });
+  await conn.query('CREATE TABLE node_txn (id INT NOT NULL)');
+  const count = async () => (await conn.query('SELECT count(*) FROM node_txn')).rows[0][0];
+  const result = await conn.transaction(async (tx) => {
+    await tx.query('INSERT INTO node_txn VALUES (1)');
+    return 'done';
+  });
+  assert.deepStrictEqual([result, await count()], ['done', 1]);
+  await assert.rejects(() => conn.transaction(async (tx) => {
+    await tx.query('INSERT INTO node_txn VALUES (2)');
+    throw new Error('stop');
+  }), /stop/);
+  assert.strictEqual(await count(), 1);
+  // A failure the work swallows must not look committed.
+  await assert.rejects(() => conn.transaction(async (tx) => {
+    await tx.query('INSERT INTO node_txn VALUES (3)');
+    await tx.query('SELECT nope').catch(() => {});
+  }), { code: '25P02' });
+  assert.strictEqual(await count(), 1);
+
+  const level = await conn.transaction(
+    (tx) => tx.query('SHOW transaction_isolation'), { isolation: 'serializable', readOnly: true }
+  );
+  assert.deepStrictEqual(level.rows, [['serializable']]);
+  await assert.rejects(() => conn.transaction((tx) => tx.query('INSERT INTO node_txn VALUES (4)'), { readOnly: true }),
+    { code: '25006' });
+  await assert.rejects(() => conn.transaction(async () => {}, { isolation: 'x; DROP TABLE node_txn' }), TypeError);
+  await assert.rejects(() => conn.transaction((tx) => tx.transaction(async () => {})), /already open/);
+  assert.strictEqual(await count(), 1);
+  await conn.close();
+
+  const pool = new Pool({ port: server.port, user: 'u', maxSize: 2 });
+  await pool.transaction((tx) => tx.query('INSERT INTO node_txn VALUES (9)'));
+  assert.deepStrictEqual((await pool.query('SELECT max(id) FROM node_txn')).rows, [[9]]);
+  await pool.close();
+});
+
+test('copy from and to streams', async (server) => {
+  const conn = await connect({ port: server.port, user: 'u' });
+  await conn.query('CREATE TABLE node_copy_s (id INT NOT NULL, t TEXT)');
+  async function* lines() {
+    for (let i = 0; i < 20000; i += 1) yield `${i}\t${'x'.repeat(50)}\n`;
+  }
+  assert.strictEqual(await conn.copyIn('COPY node_copy_s FROM STDIN', Readable.from(lines())), 20000);
+  let bytes = 0;
+  const sink = new Writable({
+    write(chunk, _enc, done) {
+      bytes += chunk.length;
+      setImmediate(done);
+    },
+  });
+  const out = await conn.copyOut('COPY node_copy_s TO STDOUT', sink);
+  assert.deepStrictEqual([out.rowCount, out.data], [20000, null]);
+  assert.strictEqual(bytes, (await conn.copyOut('COPY node_copy_s TO STDOUT')).data.length);
+
+  // A source or destination that fails rejects, loads nothing and leaves the connection usable.
+  async function* broken() {
+    yield '99999\tx\n';
+    throw new Error('disk gone');
+  }
+  await assert.rejects(() => within(8000, conn.copyIn('COPY node_copy_s FROM STDIN', broken())), /disk gone/);
+  const full = new Writable({ write(_chunk, _enc, done) { done(new Error('disk full')); } });
+  await assert.rejects(() => within(8000, conn.copyOut('COPY node_copy_s TO STDOUT', full)), /disk full/);
+  await assert.rejects(() => within(8000, conn.copyIn('COPY node_copy_s FROM STDIN', ['not a number\tx\n'])), NusaError);
+  assert.deepStrictEqual((await conn.query('SELECT count(*) FROM node_copy_s')).rows, [[20000]]);
+  await conn.close();
+});
+
+test('a value larger than one network read', async (server) => {
+  const conn = await connect({ port: server.port, user: 'u' });
+  const text = 'é'.repeat(3 * 1024 * 1024);
+  const res = await within(20000, conn.query('SELECT $1 || \'!\' AS v', [text]));
+  assert.strictEqual(res.rows[0][0], `${text}!`);
+  await conn.close();
+});
+
+test('connection URL', async (server) => {
+  const conn = await connect(`nusadb://u:p%40ss@127.0.0.1:${server.port}/nusadb?connectTimeout=5000&rowMode=object`);
+  assert.deepStrictEqual((await conn.query('SELECT current_user AS who')).rows, [{ who: 'u' }]);
+  await conn.close();
+  const named = await connect({ url: `nusadb://other@127.0.0.1:1/nusadb`, port: server.port, user: 'u' });
+  assert.deepStrictEqual((await named.query('SELECT current_user')).rows, [['u']]);
+  await named.close();
+  const pool = new Pool({ url: `nusadb://u@127.0.0.1:${server.port}/nusadb`, maxSize: 1 });
+  assert.deepStrictEqual((await pool.query('SELECT 1')).rows, [[1]]);
+  await pool.close();
+  for (const url of ['http://u@h/d', 'nusadb://h/d?connecttimeout=1', 'nusadb://h/d?tls=maybe', 'not a url:secret']) {
+    await assert.rejects(() => connect(url), (err) => err instanceof TypeError && !/secret/.test(err.message));
+  }
+});
+
 async function runTrust() {
   const server = await startServer();
   let failures = 0;
@@ -584,8 +875,32 @@ async function runScram() {
   return failures;
 }
 
+async function runTls() {
+  const server = await startServer({ user: 'alice', password: 'secret', tls: true });
+  let failures = 0;
+  try {
+    const options = { port: server.port, user: 'alice', password: 'secret' };
+    const conn = await connect({ ...options, tls: server.tls });
+    assert.strictEqual(conn._socket.encrypted, true);
+    assert.deepStrictEqual((await conn.query('SELECT 1')).rows, [[1]]);
+    await checkCancel(conn);
+    await conn.close();
+    // The certificate is checked unless the caller says not to.
+    await assert.rejects(() => connect({ ...options, tls: {} }), /self-signed|self signed/);
+    const url = `nusadb://alice:secret@127.0.0.1:${server.port}/nusadb`;
+    await (await connect(`${url}?tls=skip-verify`)).close();
+    await assert.rejects(() => within(8000, connect(`${url}?tls=true`)));
+    console.log('ok   - tls: verified connection, cancel over TLS, untrusted certificate refused');
+  } catch (err) {
+    failures += 1;
+    console.error(`FAIL - tls\n      ${err && err.stack ? err.stack : err}`);
+  }
+  server.stop();
+  return failures;
+}
+
 (async () => {
-  const failures = (await runTrust()) + (await runScram());
+  const failures = (await runTrust()) + (await runScram()) + (await runTls());
   if (failures > 0) {
     console.error(`\n${failures} test(s) failed`);
     process.exit(1);

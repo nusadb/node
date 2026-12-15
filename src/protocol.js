@@ -32,6 +32,17 @@ const TYPE_TAGS = {
   0x0e: 'JSON',
   0x0f: 'ARRAY',
   0x10: 'VECTOR',
+  0x11: 'MACADDR',
+  0x12: 'INET',
+  0x13: 'CIDR',
+  0x14: 'BIT',
+  0x15: 'VARBIT',
+  0x16: 'RANGE',
+  0x17: 'MACADDR8',
+  0x18: 'GEOMETRY',
+  0x19: 'TSVECTOR',
+  0x1a: 'TSQUERY',
+  0x1b: 'XML',
 };
 
 // An array carries its element type in the low 7 bits of the tag (protocol 1.2).
@@ -64,6 +75,8 @@ const B = {
   COPY_OUT: 0x48, // H (CopyOutResponse, §12.2)
   COPY_DATA: 0x64, // d (a COPY data chunk)
   COPY_DONE: 0x63, // c (end of the COPY data stream)
+  PORTAL_SUSPENDED: 0x7a, // z (more rows follow, §10.1)
+  NOTICE: 0x4e, // N (protocol 1.3: [severity:str][code:str][message:str])
   NOTIFICATION: 0x41, // A (async LISTEN/NOTIFY: [pid:u32][channel:str][payload:str])
 };
 
@@ -202,6 +215,11 @@ class Reader {
   }
   u32() {
     const v = this.buf.readUInt32BE(this.pos);
+    this.pos += 4;
+    return v;
+  }
+  i32() {
+    const v = this.buf.readInt32BE(this.pos);
     this.pos += 4;
     return v;
   }
