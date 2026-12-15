@@ -115,7 +115,7 @@ Each returned row is a plain object whose values are decoded from the server's c
 `TIMESTAMP`, `JSON`, `UUID`, …) → its text rendering. The model's `{ name: type }` map is a fallback
 used only when the server does not report a column's type.
 
-`INT` is 64-bit: a value within JS's safe-integer range (±2⁵³) decodes to a **number**, and a larger
+A `BIGINT` (model type `'bigint'`) holds 64 bits, an `INT` 32: a value within JS's safe-integer range (±2⁵³) decodes to a **number**, and a larger
 value decodes to a **BigInt** so no precision is lost. Typical ids and counters stay plain numbers;
 only genuinely 64-bit values become BigInt.
 
@@ -207,7 +207,8 @@ and `$or`/`$and` groups, `columns`/`selectRaw`, `distinct`, `join`/`leftJoin`/`r
 `dropTable()`, `transaction()`, `raw()`, relations (`belongsTo`/`hasMany`/`hasOne` with eager
 `.include()` / lazy `loadRelated()`), `Migrator` (versioned `migrate`/`rollback`/`status`), schema
 auto-diff (`diffSchema`/`migrationPlan`/`syncSchema`), and generic TypeScript declarations. NusaDB
-has no auto-increment, so use application-assigned ids.
+generates ids with `GENERATED ... AS IDENTITY`; `createTable()` does not declare such a column, so
+create that table with `raw()`, or use application-assigned ids.
 
 The native ORM roadmap (`info/Research_Result/nusadb_norm_v3_roadmap.md`) is complete; only
 non-additive schema changes (column drops / type changes) are deliberately left to hand-written

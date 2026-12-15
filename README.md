@@ -1,7 +1,7 @@
 # nusadb — Node.js / TypeScript driver for NusaDB
 
 A zero-dependency Node.js driver (with first-class TypeScript typings) that speaks
-the [Nusa Wire Protocol](../../docs/wire-protocol.md) (`PROTOCOL_VERSION 1.1`)
+the [Nusa Wire Protocol](../../docs/wire-protocol.md) (`PROTOCOL_VERSION 1.4`)
 directly over a socket. SCRAM-SHA-256 uses Node's built-in `crypto`.
 
 ## Install
@@ -34,7 +34,7 @@ const { connect } = require('nusadb');
 
 ### Column types
 
-The driver negotiates protocol `minor = 1`, so `query()` returns `columnTypes`
+`query()` returns `columnTypes`
 alongside `columns` — a canonical type name per column (`'INT'`, `'TEXT'`,
 `'BOOL'`, `'TIMESTAMP'`, `'NUMERIC'`, …; see `wire-protocol.md` §9.2). Against a
 1.0 server (which has no typed metadata) every entry is `null`.
@@ -67,8 +67,29 @@ const res: QueryResult = await conn.query('SELECT 1');
 ### Parameters
 
 Placeholders are positional **`$1`, `$2`, …**. Pass values as the second argument;
-`null` is SQL `NULL`. Values are sent in the wire text format. Result cells are
-returned as strings (`null` for SQL NULL).
+`null` is SQL `NULL`. Values are sent in the wire text format:
+
+| JS value | Bound as |
+| --- | --- |
+| `string`, `number`, `bigint`, `boolean` | the value; text such as `'00123'` stays text for a `TEXT` column |
+| `Date` | an instant; for a `TIMESTAMP` or `DATE`, which have no zone, its local time |
+| `Array` | a SQL array, or JSON where the parameter is `JSON` |
+| `Buffer`, `Uint8Array` | `BYTEA` |
+| plain object | JSON |
+
+A text that looks like a number or a boolean, a `Date` and an array need the parameter's type. The
+driver asks the server for it, which costs `query()` one more round trip for such values; a prepared
+statement asks once.
+
+### Concurrent statements
+
+A connection runs one statement at a time. Calls made without waiting, as in `Promise.all`, are
+queued and each gets its own result. Use a pool to run statements in parallel.
+
+### Several statements in one query
+
+For `conn.query('SELECT 1; SELECT 2')` the result is the last statement's, and `results` holds the
+result of every statement. Parameters work with a single statement only.
 
 ### Prepared statements
 
@@ -116,6 +137,15 @@ const pool = new Pool({ maxSize: 10, port: 5678, user: 'nusa-root', database: 'n
 await pool.withConnection((c) => c.query('SELECT 1'));
 ```
 
+A released connection is cleared before the next user gets it: an open transaction is rolled back,
+and `SET` values and `LISTEN` subscriptions are dropped. A connection that was lost is replaced.
+
+### Connection timeout
+
+`connectTimeout` (milliseconds) limits how long `connect()` waits for the server to accept and
+authenticate the connection; it then rejects with the code `ETIMEDOUT`. The default, `0`, waits
+without a limit.
+
 ### Authentication & TLS
 
 Pass `password` for a server started with `--auth-user`; the driver runs
@@ -136,6 +166,9 @@ await conn.rollback();   // the insert is discarded
 await conn.query("INSERT INTO t VALUES (2, 'bob')");
 await conn.commit();     // this one persists
 ```
+
+When a statement of the transaction has failed, the server rolls the transaction back on `COMMIT`, so
+`commit()` rejects with the code `25P02`.
 
 Inside a transaction, `savepoint(name)` marks a point you can later undo to with
 `rollbackToSavepoint(name)` (the transaction stays open) or forget with `releaseSavepoint(name)`:
@@ -166,13 +199,12 @@ await conn.unlisten('orders');
 ## Tests
 
 ```bash
-cargo build -p nusadb-server
-node drivers/node/test/test.js
+NUSADB_TEST_IMAGE=nusadb/nusadb:latest npm test
 ```
 
-The tests boot a real `nusadb-server` (ephemeral port, honouring
-`CARGO_TARGET_DIR`) and cover simple/parameterised/prepared queries, errors, the
-pool, and SCRAM auth.
+The tests run against a real server: a container of `NUSADB_TEST_IMAGE` (this needs Docker), or
+without it a `nusadb-server` binary from a surrounding NusaDB source tree, honouring
+`CARGO_TARGET_DIR`.
 
 ## License
 
