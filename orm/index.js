@@ -174,7 +174,7 @@ function buildWhere(where, params) {
 // Model column type → NusaDB DDL type (for createTable). Unknown types pass through upper-cased.
 const DDL_TYPES = {
   int: 'INT',
-  bigint: 'INT',
+  bigint: 'BIGINT',
   text: 'TEXT',
   bool: 'BOOL',
   boolean: 'BOOL',
@@ -193,18 +193,18 @@ function ddlType(type) {
 
 // Model column type → the canonical `data_type` that `information_schema.columns` reports for it, so
 // a model column can be compared against the live table. Mirrors `DDL_TYPES` but in the catalog's
-// spelling (e.g. a `BOOL` column reports as `boolean`, a `BIGINT`/`INT` column as `int`).
+// spelling (e.g. a `BOOL` column reports as `boolean`, an `INT` column as `integer`).
 const CATALOG_TYPES = {
-  int: 'int',
-  bigint: 'int',
+  int: 'integer',
+  bigint: 'bigint',
   text: 'text',
   bool: 'boolean',
   boolean: 'boolean',
-  float: 'float',
+  float: 'double precision',
   numeric: 'numeric',
-  timestamp: 'timestamp',
+  timestamp: 'timestamp without time zone',
   date: 'date',
-  time: 'time',
+  time: 'time without time zone',
   uuid: 'uuid',
   json: 'json',
 };
@@ -878,10 +878,14 @@ class Orm {
     await this.conn.query('BEGIN');
     try {
       const result = await work(this);
-      await this.conn.query('COMMIT');
+      const { command } = await this.conn.query('COMMIT');
+      // A statement failed and `work` went on: the server rolled the transaction back instead.
+      if (command === 'ROLLBACK') {
+        throw new Error('nusadb-orm: a statement of the transaction failed, so it was rolled back');
+      }
       return result;
     } catch (err) {
-      await this.conn.query('ROLLBACK');
+      await this.conn.query('ROLLBACK').catch(() => {});
       throw err;
     }
   }

@@ -1,89 +1,11 @@
 'use strict';
 
 // Integration test for nusadb-orm against a real nusadb-server.
-// Run after `cargo build -p nusadb-server`:  node drivers/node/orm/test.js
+// Run: NUSADB_TEST_IMAGE=nusadb/nusadb:latest node orm/test.js  (see ../test/server.js).
 
 const assert = require('assert');
-const net = require('net');
-const path = require('path');
-const fs = require('fs');
-const os = require('os');
-const { spawn } = require('child_process');
-
 const { Orm, Migrator } = require('./index');
-
-const REPO_ROOT = path.resolve(__dirname, '..', '..', '..');
-
-function serverBinary() {
-  const bases = [];
-  if (process.env.CARGO_TARGET_DIR) bases.push(process.env.CARGO_TARGET_DIR);
-  bases.push(path.join(REPO_ROOT, 'target'));
-  const names = process.platform === 'win32' ? ['nusadb-server.exe'] : ['nusadb-server'];
-  for (const base of bases) {
-    for (const profile of ['debug', 'release']) {
-      for (const name of names) {
-        const p = path.join(base, profile, name);
-        if (fs.existsSync(p)) return p;
-      }
-    }
-  }
-  return null;
-}
-
-function freePort() {
-  return new Promise((resolve, reject) => {
-    const srv = net.createServer();
-    srv.listen(0, '127.0.0.1', () => {
-      const { port } = srv.address();
-      srv.close(() => resolve(port));
-    });
-    srv.on('error', reject);
-  });
-}
-
-function waitReady(port, deadlineMs = 15000) {
-  const start = Date.now();
-  return new Promise((resolve, reject) => {
-    const tryOnce = () => {
-      const sock = net.connect({ host: '127.0.0.1', port }, () => {
-        sock.destroy();
-        resolve();
-      });
-      sock.on('error', () => {
-        sock.destroy();
-        if (Date.now() - start > deadlineMs) reject(new Error('server not ready'));
-        else setTimeout(tryOnce, 100);
-      });
-    };
-    tryOnce();
-  });
-}
-
-async function startServer() {
-  const bin = serverBinary();
-  if (!bin) {
-    console.log('SKIP: nusadb-server binary not found; run `cargo build -p nusadb-server`');
-    process.exit(0);
-  }
-  const port = await freePort();
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nusadb-orm-'));
-  const child = spawn(bin, ['--listen', `127.0.0.1:${port}`, '--data-dir', dir], {
-    stdio: 'ignore',
-    env: { ...process.env, RUST_LOG: 'error' },
-  });
-  await waitReady(port);
-  return {
-    port,
-    stop() {
-      child.kill();
-      try {
-        fs.rmSync(dir, { recursive: true, force: true });
-      } catch (_e) {
-        // ignore
-      }
-    },
-  };
-}
+const { startServer } = require('../test/server');
 
 let passed = 0;
 let failed = 0;
@@ -122,7 +44,7 @@ async function run(name, fn) {
   await run('64-bit INT decodes losslessly (R42-B.04)', async () => {
     // 2^53 + 1 is not representable as a JS number; it must come back as an exact BigInt.
     const big = 9007199254740993n;
-    await orm.raw('CREATE TABLE big_int (id INT NOT NULL, n INT NOT NULL)');
+    await orm.raw('CREATE TABLE big_int (id INT NOT NULL, n BIGINT NOT NULL)');
     const Big = orm.model('big_int', { id: 'int', n: 'int' });
     await Big.insert({ id: 1, n: big });
     const row = await Big.select().where({ id: 1 }).first();
@@ -282,6 +204,25 @@ async function run(name, fn) {
       })
     );
     assert.strictEqual(await Account.select().where({ id: 99 }).first(), null);
+
+    // A failed statement that `work` swallows still rolls back, and must not look committed.
+    await assert.rejects(
+      orm.transaction(async (tx) => {
+        await tx.model('account').insert({ id: 99, name: 'ghost', balance: 0, active: false });
+        await tx.raw('SELECT nope').catch(() => {});
+      }),
+      /rolled back/
+    );
+    assert.strictEqual(await Account.select().where({ id: 99 }).first(), null);
+  });
+
+  await run('every model type creates a column the catalog reports back', async () => {
+    const types = ['int', 'bigint', 'text', 'bool', 'float', 'numeric', 'timestamp', 'date', 'time', 'uuid', 'json'];
+    const All = orm.model('all_types', Object.fromEntries(types.map((type) => [`c_${type}`, type])));
+    await All.createTable();
+    assert.deepStrictEqual((await All.diffSchema()).mismatched, []);
+    await All.insert({ c_bigint: 9007199254740993n });
+    assert.strictEqual((await All.select().first()).c_bigint, 9007199254740993n);
   });
 
   await run('NORM-v2: where operators + count + DDL', async () => {
@@ -503,7 +444,7 @@ async function run(name, fn) {
     const diff4 = await Thing4.diffSchema();
     assert.deepStrictEqual(
       diff4.mismatched.map((m) => [m.name, m.liveType, m.modelType]),
-      [['name', 'text', 'int']]
+      [['name', 'text', 'integer']]
     );
 
     await Thing.dropTable();
