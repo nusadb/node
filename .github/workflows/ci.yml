@@ -24,14 +24,51 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
 
-      # The test suite (test/test.js) boots a real `nusadb-server` binary, which is not
-      # present in this repository, so it cannot run here. These checks are what can be
-      # verified standalone: the package loads, and the published tarball is complete.
+      # What can be verified without a server; the test suites run in the integration job.
       - name: Load the driver
         run: node -e "const d = require('./src/index'); if (typeof d.connect !== 'function') { throw new Error('connect() missing from the driver export'); }"
 
       - name: Pack (dry run)
         run: npm pack --dry-run
+
+  # The test suites of the driver and the ORM, against the published server image.
+  integration:
+    name: integration (node ${{ matrix.node }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['16', '22']
+    env:
+      NUSADB_TEST_IMAGE: nusadb/nusadb:latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+
+      - name: Pull the server image
+        run: docker pull "$NUSADB_TEST_IMAGE"
+
+      - name: Driver tests
+        run: npm test
+
+      # A `Date` crosses the wire in local time for a TIMESTAMP, so run in zones on both sides of UTC.
+      - name: Driver tests (Asia/Jakarta)
+        run: TZ=Asia/Jakarta npm test
+
+      - name: Driver tests (America/New_York)
+        run: TZ=America/New_York npm test
+
+      - name: Install the ORM against the locally packed driver
+        run: |
+          tarball="$(npm pack --silent | tail -1)"
+          npm --prefix orm install "$PWD/$tarball" --no-save
+
+      - name: ORM tests
+        run: node orm/test.js
 
   orm:
     name: orm (node ${{ matrix.node }})
