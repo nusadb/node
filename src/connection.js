@@ -4,6 +4,7 @@ const net = require('net');
 const tls = require('tls');
 const { encode, Reader, B, AUTH, HEADER_LEN, MAX_FRAME_LEN, SCRAM_MECHANISM, typeName } = require('./protocol');
 const scram = require('./scram');
+const { encodeParam, needsType, declaredTypes } = require('./params');
 
 /** A server error carrying a 5-character SQLSTATE (docs/wire-protocol.md §14). */
 class NusaError extends Error {
@@ -15,9 +16,12 @@ class NusaError extends Error {
   }
 }
 
-/** Reads length-delimited frames off a socket and hands them out one at a time. */
+/** Reads length-delimited frames off a socket and hands them out one at a time. `onFrame` sees each
+ * frame first and returns true to keep it from the queue. */
 class FrameReader {
-  constructor(socket) {
+  constructor(socket, onFrame) {
+    this._onFrame = onFrame;
+    this.onFail = null;
     this._buf = Buffer.alloc(0);
     this._queue = [];
     this._waiters = [];
@@ -38,6 +42,7 @@ class FrameReader {
       if (this._buf.length < total) break;
       const msg = { type: this._buf[0], payload: Buffer.from(this._buf.subarray(HEADER_LEN, total)) };
       this._buf = this._buf.subarray(total);
+      if (this._onFrame(msg)) continue;
       const waiter = this._waiters.shift();
       if (waiter) waiter.resolve(msg);
       else this._queue.push(msg);
@@ -49,40 +54,17 @@ class FrameReader {
     this._error = err;
     for (const w of this._waiters) w.reject(err);
     this._waiters = [];
+    if (this.onFail) this.onFail(err);
+  }
+
+  get error() {
+    return this._error;
   }
 
   read() {
     if (this._queue.length) return Promise.resolve(this._queue.shift());
     if (this._error) return Promise.reject(this._error);
     return new Promise((resolve, reject) => this._waiters.push({ resolve, reject }));
-  }
-
-  /** Read the next frame, or resolve to `null` after `ms` if none arrives. `ms === null` blocks.
-   * On timeout the pending waiter is removed so it never swallows a later frame. */
-  readWithTimeout(ms) {
-    if (this._queue.length) return Promise.resolve(this._queue.shift());
-    if (this._error) return Promise.reject(this._error);
-    return new Promise((resolve, reject) => {
-      let timer = null;
-      const waiter = {
-        resolve: (msg) => {
-          if (timer) clearTimeout(timer);
-          resolve(msg);
-        },
-        reject: (err) => {
-          if (timer) clearTimeout(timer);
-          reject(err);
-        },
-      };
-      this._waiters.push(waiter);
-      if (ms !== null && ms !== undefined) {
-        timer = setTimeout(() => {
-          const idx = this._waiters.indexOf(waiter);
-          if (idx >= 0) this._waiters.splice(idx, 1);
-          resolve(null);
-        }, ms);
-      }
-    });
   }
 }
 
@@ -103,14 +85,6 @@ function quoteLiteral(text) {
 /** Decode a NotificationResponse body: `[pid:u32][channel:str][payload:str]`. */
 function decodeNotification(r) {
   return { pid: r.u32(), channel: r.str(), payload: r.str() };
-}
-
-function encodeParam(value) {
-  if (value === null || value === undefined) return null;
-  // A Buffer binds as the BYTEA text form `\x<hex>`, which the server coerces into a BYTEA column.
-  if (Buffer.isBuffer(value)) return Buffer.from(`\\x${value.toString('hex')}`, 'utf8');
-  if (typeof value === 'boolean') return Buffer.from(value ? 'true' : 'false');
-  return Buffer.from(String(value), 'utf8');
 }
 
 /** Decode the BYTEA text form `\x<hex>` to a Buffer. */
@@ -239,8 +213,18 @@ function decodeCell(cell, type) {
 class Connection {
   constructor(socket, options) {
     this._socket = socket;
-    this._reader = new FrameReader(socket);
+    this._reader = new FrameReader(socket, (msg) => this._intercept(msg));
+    this._reader.onFail = (err) => this._failPolls(err);
     this._options = options;
+    // One statement uses the wire at a time: each waits for the ones called before it.
+    this._tail = Promise.resolve();
+    this._active = 0;
+    // The transaction state of the last ReadyForQuery: 'I' idle, 'T' in a transaction, 'E' failed.
+    this._txStatus = 'I';
+    // What a pool has to undo before another user gets this connection.
+    this._settingsChanged = false;
+    this._listening = false;
+    this._polls = [];
     this._counter = 0;
     this.backendKey = null;
     // When `autocommit` is false, a transaction is opened lazily (BEGIN) before the first statement
@@ -252,6 +236,9 @@ class Connection {
 
   /** Open, handshake, and authenticate. Returns a ready Connection. */
   static connect(options = {}) {
+    if (typeof options === 'string') {
+      return Promise.reject(new TypeError('nusadb: connect() takes an options object, not a string'));
+    }
     const opts = {
       host: '127.0.0.1',
       port: 5678,
@@ -260,9 +247,19 @@ class Connection {
       password: 'nusa-root',
       tls: null,
       autocommit: true,
+      connectTimeout: 0,
       ...options,
     };
-    return new Promise((resolve, reject) => {
+    return new Promise((resolvePromise, rejectPromise) => {
+      let timer = null;
+      const resolve = (conn) => {
+        clearTimeout(timer);
+        resolvePromise(conn);
+      };
+      const reject = (err) => {
+        clearTimeout(timer);
+        rejectPromise(err);
+      };
       const onError = (e) => reject(e);
       const socket = opts.tls
         ? tls.connect({ host: opts.host, port: opts.port, ...opts.tls }, onConnect)
@@ -271,6 +268,16 @@ class Connection {
       // coalescing small frames only adds delayed-ACK latency per round-trip.
       socket.setNoDelay(true);
       socket.once('error', onError);
+      if (opts.connectTimeout > 0) {
+        timer = setTimeout(() => {
+          const err = new Error(`nusadb: no connection within ${opts.connectTimeout} ms`);
+          err.code = 'ETIMEDOUT';
+          reject(err);
+          // Destroying a socket that is still connecting may raise an error nobody waits for.
+          socket.on('error', () => {});
+          socket.destroy();
+        }, opts.connectTimeout);
+      }
       function onConnect() {
         socket.removeListener('error', onError);
         const conn = new Connection(socket, opts);
@@ -286,10 +293,84 @@ class Connection {
     this._socket.write(frame);
   }
 
+  /** Run `work` once every earlier statement on this connection has had its whole answer. */
+  _exclusive(work) {
+    this._active += 1;
+    const run = this._tail.then(work);
+    const done = () => {
+      this._active -= 1;
+    };
+    this._tail = run.then(done, done);
+    return run;
+  }
+
+  /** Take the frames that are not part of a statement's answer. */
+  _intercept(msg) {
+    if (msg.type === B.NOTIFICATION) {
+      const note = decodeNotification(new Reader(msg.payload));
+      const poll = this._polls.shift();
+      if (poll) poll.resolve(note);
+      else this._notifications.push(note);
+      return true;
+    }
+    if (msg.type === B.ERROR && this._ready && this._active === 0) {
+      // No statement is running, so this is the server's reason for ending the session.
+      const r = new Reader(msg.payload);
+      this._reader._fail(new NusaError(r.str(), r.str()));
+      return true;
+    }
+    return false;
+  }
+
+  _failPolls(err) {
+    const polls = this._polls;
+    this._polls = [];
+    for (const poll of polls) poll.reject(err);
+  }
+
+  /** Whether the connection can still run statements. */
+  get isOpen() {
+    return this._reader.error === null && !this._socket.destroyed;
+  }
+
+  /** Note the transaction state a ReadyForQuery carries. */
+  _onReady(msg) {
+    if (msg.payload.length) this._txStatus = String.fromCharCode(msg.payload[0]);
+    if (this._txStatus !== 'I') this._reportsTxn = true;
+    // A server that never reports a transaction leaves the flag to BEGIN, commit() and rollback().
+    if (this._reportsTxn) this._inTxn = this._txStatus !== 'I';
+  }
+
+  /** Whether a pool has to call _reset() before handing the connection to someone else. */
+  get _needsReset() {
+    return this._active > 0 || this._inTxn || this._settingsChanged || this._listening
+      || this._notifications.length > 0;
+  }
+
+  /** Undo what the last user left: an open transaction, SET values, subscriptions. */
+  _reset() {
+    return this._exclusive(async () => {
+      if (this._inTxn) {
+        await this._runControl('ROLLBACK');
+        this._inTxn = false;
+      }
+      if (this._settingsChanged) {
+        await this._runControl('RESET ROLE');
+        await this._runControl('RESET ALL');
+        this._settingsChanged = false;
+      }
+      if (this._listening) {
+        await this._runControl('UNLISTEN *');
+        this._listening = false;
+      }
+      this._notifications = [];
+    });
+  }
+
   /** Send a transaction-control statement (BEGIN/COMMIT/ROLLBACK) and drain to ReadyForQuery. */
   async _runControl(sql) {
     this._send(encode.query(sql));
-    await this._collect();
+    return this._collect();
   }
 
   /** Open a transaction before the first statement when not in autocommit mode. */
@@ -300,21 +381,27 @@ class Connection {
     }
   }
 
-  /** Commit the current transaction. A no-op in autocommit mode or with no open transaction. */
-  async commit() {
-    if (!this._options.autocommit && this._inTxn) {
-      await this._runControl('COMMIT');
+  /** Commit the current transaction. A no-op in autocommit mode or with no open transaction. Rejects
+   * when a statement of the transaction had failed: the server then rolls it back. */
+  commit() {
+    return this._exclusive(async () => {
+      if (this._options.autocommit || !this._inTxn) return;
+      const { tag } = await this._runControl('COMMIT');
       this._inTxn = false;
-    }
+      if (tag === 'ROLLBACK') {
+        throw new NusaError('25P02', 'a statement of the transaction failed, so COMMIT rolled it back');
+      }
+    });
   }
 
   /** Roll back the current transaction, discarding its uncommitted changes. A no-op in autocommit
    * mode or with no open transaction. */
-  async rollback() {
-    if (!this._options.autocommit && this._inTxn) {
+  rollback() {
+    return this._exclusive(async () => {
+      if (this._options.autocommit || !this._inTxn) return;
       await this._runControl('ROLLBACK');
       this._inTxn = false;
-    }
+    });
   }
 
   /** Establish a savepoint inside the open transaction (SAVEPOINT name) — a named marker you can
@@ -324,44 +411,54 @@ class Connection {
     if (this._options.autocommit) {
       throw new Error('nusadb: cannot set a savepoint in autocommit mode');
     }
-    await this._beginIfNeeded();
-    await this._runControl(`SAVEPOINT ${quoteIdentifier(name)}`);
+    const sql = `SAVEPOINT ${quoteIdentifier(name)}`;
+    await this._exclusive(async () => {
+      await this._beginIfNeeded();
+      await this._runControl(sql);
+    });
   }
 
   /** Roll back to a savepoint (ROLLBACK TO SAVEPOINT name); the transaction stays open. */
   async rollbackToSavepoint(name) {
-    if (this._options.autocommit || !this._inTxn) {
-      throw new Error('nusadb: no active transaction to roll back to a savepoint');
-    }
-    await this._runControl(`ROLLBACK TO SAVEPOINT ${quoteIdentifier(name)}`);
+    const sql = `ROLLBACK TO SAVEPOINT ${quoteIdentifier(name)}`;
+    await this._exclusive(async () => {
+      if (this._options.autocommit || !this._inTxn) {
+        throw new Error('nusadb: no active transaction to roll back to a savepoint');
+      }
+      await this._runControl(sql);
+    });
   }
 
   /** Release (forget) a savepoint (RELEASE SAVEPOINT name), keeping its work. */
   async releaseSavepoint(name) {
-    if (this._options.autocommit || !this._inTxn) {
-      throw new Error('nusadb: no active transaction to release a savepoint');
-    }
-    await this._runControl(`RELEASE SAVEPOINT ${quoteIdentifier(name)}`);
+    const sql = `RELEASE SAVEPOINT ${quoteIdentifier(name)}`;
+    await this._exclusive(async () => {
+      if (this._options.autocommit || !this._inTxn) {
+        throw new Error('nusadb: no active transaction to release a savepoint');
+      }
+      await this._runControl(sql);
+    });
   }
 
   /** Subscribe to asynchronous notifications on `channel` (LISTEN channel). Collect them with
    * notifications() or poll(). */
   async listen(channel) {
-    await this._runControl(`LISTEN ${quoteIdentifier(channel)}`);
+    const sql = `LISTEN ${quoteIdentifier(channel)}`;
+    await this._exclusive(() => this._runControl(sql));
   }
 
   /** Stop listening on `channel` (UNLISTEN channel), or on every channel when `channel` is omitted
    * (UNLISTEN *). */
   async unlisten(channel) {
     const target = channel === undefined || channel === null ? '*' : quoteIdentifier(channel);
-    await this._runControl(`UNLISTEN ${target}`);
+    await this._exclusive(() => this._runControl(`UNLISTEN ${target}`));
   }
 
   /** Send a notification on `channel` with an optional `payload` (NOTIFY channel[, 'payload']). */
   async notify(channel, payload) {
     let sql = `NOTIFY ${quoteIdentifier(channel)}`;
     if (payload !== undefined && payload !== null) sql += `, ${quoteLiteral(payload)}`;
-    await this._runControl(sql);
+    await this._exclusive(() => this._runControl(sql));
   }
 
   /** Return and clear the notifications already received (buffered while reading other responses).
@@ -377,14 +474,27 @@ class Connection {
    * meaningful after listen(). */
   async poll(timeoutMs = 0) {
     if (this._notifications.length) return this._notifications.shift();
-    const msg = await this._reader.readWithTimeout(timeoutMs);
-    if (msg === null) return null;
-    if (msg.type === B.NOTIFICATION) return decodeNotification(new Reader(msg.payload));
-    if (msg.type === B.ERROR) {
-      const r = new Reader(msg.payload);
-      throw new NusaError(r.str(), r.str());
-    }
-    throw new Error(`nusadb: unexpected message ${msg.type} while polling for notifications`);
+    if (this._reader.error) throw this._reader.error;
+    return new Promise((resolve, reject) => {
+      let timer = null;
+      const poll = {
+        resolve: (note) => {
+          clearTimeout(timer);
+          resolve(note);
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+      };
+      this._polls.push(poll);
+      if (timeoutMs !== null && timeoutMs !== undefined) {
+        timer = setTimeout(() => {
+          this._polls.splice(this._polls.indexOf(poll), 1);
+          resolve(null);
+        }, timeoutMs);
+      }
+    });
   }
 
   async _read() {
@@ -395,7 +505,10 @@ class Connection {
     this._send(encode.startup(this._options.user, this._options.database));
     for (;;) {
       const msg = await this._read();
-      if (msg.type === B.READY) return;
+      if (msg.type === B.READY) {
+        this._ready = true;
+        return;
+      }
       if (msg.type === B.ERROR) {
         const r = new Reader(msg.payload);
         throw new NusaError(r.str(), r.str());
@@ -454,57 +567,78 @@ class Connection {
     }
   }
 
+  /** Read one answer up to ReadyForQuery. `results` holds one entry per statement that completed;
+   * `parameterTypes` the type tags of a described statement's parameters. */
   async _collect() {
-    let columns = [];
-    // Per-column type name, parallel to `columns`. `null` for an untyped (protocol 1.0)
-    // RowDescription; a canonical type name (e.g. 'INT') for the 1.1 typed form.
-    let columnTypes = [];
-    const rows = [];
-    let tag = null;
+    const results = [];
+    let parameterTypes = [];
+    let current = emptyResult();
     let error = null;
     for (;;) {
       const msg = await this._read();
       const r = new Reader(msg.payload);
       switch (msg.type) {
-        case B.ROW_DESCRIPTION: {
+        case B.ROW_DESCRIPTION:
+        case B.ROW_DESCRIPTION_TYPED:
+        case B.ROW_DESCRIPTION_META: {
+          current = emptyResult();
           const n = r.u16();
-          columns = [];
-          columnTypes = [];
           for (let i = 0; i < n; i += 1) {
-            columns.push(r.str());
-            columnTypes.push(null);
+            current.columns.push(r.str());
+            // Untyped (protocol 1.0): no type name.
+            current.columnTypes.push(msg.type === B.ROW_DESCRIPTION ? null : typeName(r.u8()));
+            if (msg.type === B.ROW_DESCRIPTION_META) r.skip(r.u16());
           }
           break;
         }
-        case B.ROW_DESCRIPTION_TYPED: {
+        case B.PARAMETER_DESCRIPTION: {
           const n = r.u16();
-          columns = [];
-          columnTypes = [];
-          for (let i = 0; i < n; i += 1) {
-            columns.push(r.str());
-            columnTypes.push(typeName(r.u8()));
-          }
+          // Before protocol 1.4 the count comes alone.
+          parameterTypes = [...r.rest()].slice(0, n);
           break;
         }
         case B.DATA_ROW:
-          rows.push(r.fields());
+          current.rows.push(r.fields());
           break;
         case B.COMMAND_COMPLETE:
-          tag = r.str();
+          current.tag = r.str();
+          if (current.tag === 'SET') this._settingsChanged = true;
+          else if (current.tag === 'LISTEN') this._listening = true;
+          results.push(current);
+          current = emptyResult();
           break;
-        case B.NOTIFICATION:
-          // A pending LISTEN/NOTIFY message can lead the next query's response; buffer it.
-          this._notifications.push(decodeNotification(r));
+        case B.COPY_IN:
+          // The server waits for data this call does not have: end the COPY, or both sides wait.
+          this._send(encode.copyFail('the statement was not sent through copyIn()'));
+          error = new Error('nusadb: use copyIn() for COPY ... FROM STDIN');
+          break;
+        case B.COPY_OUT:
+          error = new Error('nusadb: use copyOut() for COPY ... TO STDOUT');
           break;
         case B.ERROR:
-          error = new NusaError(r.str(), r.str());
+          error = error || new NusaError(r.str(), r.str());
           break;
         case B.READY:
+          this._onReady(msg);
           if (error) throw error;
-          return { columns, columnTypes, rows, tag };
+          return { ...(results[results.length - 1] || current), results, parameterTypes };
         default:
           break;
       }
+    }
+  }
+
+  /** The type tags of the parameters of `sql`, or an empty list when the server cannot tell. */
+  async _parameterTypes(sql) {
+    this._send(encode.parse('', sql));
+    this._send(encode.describeStatement(''));
+    this._send(encode.sync());
+    try {
+      return (await this._collect()).parameterTypes;
+    } catch (err) {
+      // Running the statement reports the same error, where the caller expects it.
+      if (err instanceof NusaError) return [];
+      throw err;
     }
   }
 
@@ -513,45 +647,59 @@ class Connection {
     return `nusa_${prefix}_${this._counter}`;
   }
 
-  /** Run one SQL string (simple query). Returns { columns, rows, rowCount, command }. */
+  /** Run one SQL string. Returns { columns, columnTypes, rows, rowCount, command }. For several
+   * statements separated by `;` that is the last one's result, and `results` holds every one's. */
   async query(sql, params) {
-    await this._beginIfNeeded();
-    let raw;
-    if (params && params.length) {
-      const encoded = params.map(encodeParam);
-      this._send(encode.parse('', sql));
-      this._send(encode.bind('', '', encoded));
-      this._send(encode.describePortal(''));
-      this._send(encode.execute('', 0));
-      this._send(encode.sync());
-      raw = await this._collect();
-    } else {
-      this._send(encode.query(sql));
-      raw = await this._collect();
-    }
-    return shape(raw);
+    return this._exclusive(async () => {
+      await this._beginIfNeeded();
+      if (params && params.length) {
+        const types = params.some(needsType) ? await this._parameterTypes(sql) : [];
+        const encoded = params.map((value, i) => encodeParam(value, types[i]));
+        this._send(encode.parse('', sql, declaredTypes(types)));
+        this._send(encode.bind('', '', encoded));
+        this._send(encode.describePortal(''));
+        this._send(encode.execute('', 0));
+        this._send(encode.sync());
+      } else {
+        this._send(encode.query(sql));
+      }
+      return shape(await this._collect());
+    });
   }
 
   /** Prepare a named statement; returns a handle with .execute(params). */
   async prepare(sql) {
-    const name = this._freshName('stmt');
-    this._send(encode.parse(name, sql));
-    this._send(encode.sync());
-    await this._collect(); // surfaces a parse error
-    const self = this;
+    const { name, types } = await this._exclusive(() => this._prepare(sql));
     return {
       name,
-      async execute(params) {
-        await self._beginIfNeeded();
-        const encoded = (params || []).map(encodeParam);
-        const portal = self._freshName('portal');
-        self._send(encode.bind(portal, name, encoded));
-        self._send(encode.describePortal(portal));
-        self._send(encode.execute(portal, 0));
-        self._send(encode.sync());
-        return shape(await self._collect());
-      },
+      execute: (params) => this._exclusive(async () => {
+        await this._beginIfNeeded();
+        const encoded = (params || []).map((value, i) => encodeParam(value, types[i]));
+        const portal = this._freshName('portal');
+        this._send(encode.bind(portal, name, encoded));
+        this._send(encode.describePortal(portal));
+        this._send(encode.execute(portal, 0));
+        this._send(encode.sync());
+        return shape(await this._collect());
+      }),
     };
+  }
+
+  async _prepare(sql) {
+    const name = this._freshName('stmt');
+    this._send(encode.parse(name, sql));
+    this._send(encode.describeStatement(name));
+    this._send(encode.sync());
+    const { parameterTypes: types } = await this._collect(); // surfaces a parse error
+    const declared = declaredTypes(types);
+    if (!declared.length) return { name, types };
+    // Parse takes the types, so the statement is prepared again now that they are known.
+    const typedName = this._freshName('stmt');
+    this._send(encode.parse(typedName, sql, declared));
+    this._send(encode.closeStatement(name));
+    this._send(encode.sync());
+    await this._collect();
+    return { name: typedName, types };
   }
 
   /**
@@ -580,8 +728,12 @@ class Connection {
    * RLS-protected table) rejects; the connection stays usable.
    */
   async copyIn(sql, data) {
-    await this._beginIfNeeded();
     const buf = Buffer.isBuffer(data) ? data : Buffer.from(String(data), 'utf8');
+    return this._exclusive(() => this._copyIn(sql, buf));
+  }
+
+  async _copyIn(sql, buf) {
+    await this._beginIfNeeded();
     this._send(encode.query(sql));
     await this._awaitCopyStart(B.COPY_IN);
     for (let off = 0; off < buf.length; off += 65536) {
@@ -596,6 +748,10 @@ class Connection {
    * Buffer of the server's text-format rows (tab-delimited, `\N` for NULL).
    */
   async copyOut(sql) {
+    return this._exclusive(() => this._copyOut(sql));
+  }
+
+  async _copyOut(sql) {
     await this._beginIfNeeded();
     this._send(encode.query(sql));
     await this._awaitCopyStart(B.COPY_OUT);
@@ -628,6 +784,7 @@ class Connection {
         const r = new Reader(msg.payload);
         error = new NusaError(r.str(), r.str());
       } else if (msg.type === B.READY) {
+        this._onReady(msg);
         throw error || new Error('nusadb: COPY did not start');
       }
     }
@@ -645,6 +802,7 @@ class Connection {
         const r = new Reader(msg.payload);
         error = new NusaError(r.str(), r.str());
       } else if (msg.type === B.READY) {
+        this._onReady(msg);
         if (error) throw error;
         return affected(tag) || 0;
       }
@@ -655,7 +813,10 @@ class Connection {
   async _drainToReady() {
     for (;;) {
       const msg = await this._read();
-      if (msg.type === B.READY) return;
+      if (msg.type === B.READY) {
+        this._onReady(msg);
+        return;
+      }
     }
   }
 
@@ -670,6 +831,10 @@ class Connection {
   }
 }
 
+function emptyResult() {
+  return { columns: [], columnTypes: [], rows: [], tag: null };
+}
+
 function affected(tag) {
   if (!tag) return null;
   const last = tag.split(' ').pop();
@@ -678,6 +843,12 @@ function affected(tag) {
 }
 
 function shape(raw) {
+  const result = shapeOne(raw);
+  if (raw.results.length > 1) result.results = raw.results.map(shapeOne);
+  return result;
+}
+
+function shapeOne(raw) {
   const types = raw.columnTypes || [];
   // Each cell decodes to its natural JS type by the column's protocol 1.1 type tag (see decodeCell).
   const rows = raw.rows.map((fieldList) => fieldList.map((cell, i) => decodeCell(cell, types[i])));

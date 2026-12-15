@@ -16,9 +16,28 @@ export interface ConnectOptions {
    * {@link Connection.commit} / {@link Connection.rollback}.
    */
   autocommit?: boolean;
+  /** Milliseconds to wait for the connection to open and authenticate; `0` (the default) waits
+   * without a limit. */
+  connectTimeout?: number;
 }
 
-export type Param = string | number | boolean | Buffer | null | undefined;
+/**
+ * A parameter value. An array binds as a SQL array (as JSON for a JSON parameter) and a plain object
+ * as JSON. A `Date` is an instant; for a `TIMESTAMP` or `DATE`, which have no zone, it is written
+ * as local time.
+ */
+export type Param =
+  | string
+  | number
+  | bigint
+  | boolean
+  | Buffer
+  | Uint8Array
+  | Date
+  | readonly unknown[]
+  | { readonly [key: string]: unknown }
+  | null
+  | undefined;
 
 /**
  * A decoded cell value. The driver decodes each cell to its natural JS type by the column's
@@ -53,6 +72,14 @@ export interface QueryResult {
   rowCount: number | null;
   /** The server's command tag (e.g. "SELECT 3", "INSERT 1"). */
   command: string | null;
+  /** The result of every statement, when the SQL held several; the fields above are the last one's. */
+  results?: QueryResult[];
+}
+
+export interface Notification {
+  pid: number;
+  channel: string;
+  payload: string;
 }
 
 export interface PreparedStatement {
@@ -70,10 +97,29 @@ export declare class Connection {
   readonly backendKey: { pid: number; secret: number } | null;
   query(sql: string, params?: Param[]): Promise<QueryResult>;
   prepare(sql: string): Promise<PreparedStatement>;
-  /** Commit the current transaction (no-op in autocommit mode or with no open transaction). */
+  executeMany(sql: string, paramSets: Param[][]): Promise<{ rowCount: number; counts: number[] }>;
+  /** Bulk-load through `COPY ... FROM STDIN`; resolves to the number of rows loaded. */
+  copyIn(sql: string, data: Buffer | string): Promise<number>;
+  /** Bulk-export through `COPY ... TO STDOUT`. */
+  copyOut(sql: string): Promise<{ rowCount: number; data: Buffer }>;
+  /** Commit the current transaction (no-op in autocommit mode or with no open transaction). Rejects
+   * when a statement of the transaction had failed: the server then rolls it back. */
   commit(): Promise<void>;
   /** Roll back the current transaction (no-op in autocommit mode or with no open transaction). */
   rollback(): Promise<void>;
+  savepoint(name: string): Promise<void>;
+  rollbackToSavepoint(name: string): Promise<void>;
+  releaseSavepoint(name: string): Promise<void>;
+  listen(channel: string): Promise<void>;
+  /** Stop listening on `channel`, or on every channel when it is omitted. */
+  unlisten(channel?: string | null): Promise<void>;
+  notify(channel: string, payload?: string | null): Promise<void>;
+  /** Return and clear the notifications already received. */
+  notifications(): Notification[];
+  /** Wait for the next notification; `null` on timeout. A `timeoutMs` of `null` waits without a limit. */
+  poll(timeoutMs?: number | null): Promise<Notification | null>;
+  /** Whether the connection can still run statements. */
+  readonly isOpen: boolean;
   close(): Promise<void>;
 }
 

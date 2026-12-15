@@ -1,15 +1,16 @@
 'use strict';
 
-// Low-level Nusa Wire Protocol codec (docs/wire-protocol.md, PROTOCOL_VERSION 1.1).
+// Low-level Nusa Wire Protocol codec (docs/wire-protocol.md, PROTOCOL_VERSION 1.4).
 // A frame is [type:u8][len:u32][payload]; len is the total including the 5-byte
 // header. Big-endian throughout; strings are [len:u32][utf8 bytes], not null-terminated.
 
 const PROTOCOL_MAGIC = 0x4e555341; // "NUSA"
 const PROTOCOL_MAJOR = 1;
-// Protocol 1.1 (R42-B.02): request minor 1 to receive the typed RowDescription (per-column type
-// tags). A 1.0 server ignores the minor and answers with the classic untyped RowDescription, which
-// the driver still handles — so requesting 1 is safe against any server.
-const PROTOCOL_MINOR = 1;
+// Minor 1 brings per-column type tags; minor 4 brings the type of each parameter of a described
+// statement, which the driver needs to bind a text that looks like a number. The server answers at
+// the lower of the two minors and the driver handles every older form, so requesting 4 is safe
+// against any server.
+const PROTOCOL_MINOR = 4;
 
 // Column type tags carried by RowDescriptionTyped (protocol 1.1, wire-protocol.md §9.2). Maps the
 // 1-byte tag to a canonical type name; an unrecognised tag (or 0x00) is treated as UNKNOWN/TEXT.
@@ -33,7 +34,11 @@ const TYPE_TAGS = {
   0x10: 'VECTOR',
 };
 
+// An array carries its element type in the low 7 bits of the tag (protocol 1.2).
+const ARRAY_OF = 0x80;
+
 function typeName(tag) {
+  if (tag & ARRAY_OF) return 'ARRAY';
   return TYPE_TAGS[tag] || 'UNKNOWN';
 }
 const HEADER_LEN = 5;
@@ -49,6 +54,7 @@ const B = {
   ERROR: 0x45, // E
   ROW_DESCRIPTION: 0x54, // T
   ROW_DESCRIPTION_TYPED: 0x79, // y (protocol 1.1)
+  ROW_DESCRIPTION_META: 0x6d, // m (protocol 1.4)
   DATA_ROW: 0x44, // D
   PARSE_COMPLETE: 0x31, // 1
   BIND_COMPLETE: 0x32, // 2
@@ -69,6 +75,7 @@ const F = {
   BIND: 0x42, // B
   DESCRIBE: 0x44, // D
   EXECUTE: 0x45, // E
+  CLOSE: 0x43, // C
   SYNC: 0x59, // Y
   SASL_INITIAL: 0x70, // p
   SASL_RESPONSE: 0x72, // r
@@ -132,14 +139,21 @@ const encode = {
   query(sql) {
     return frame(F.QUERY, str(sql));
   },
-  parse(name, sql) {
-    return frame(F.PARSE, Buffer.concat([str(name), str(sql), u16(0)]));
+  /** `types` declares a type tag per placeholder; 0 leaves one for the server to infer. */
+  parse(name, sql, types = []) {
+    return frame(F.PARSE, Buffer.concat([str(name), str(sql), u16(types.length), Buffer.from(types)]));
   },
   bind(portal, statement, values) {
     return frame(F.BIND, Buffer.concat([str(portal), str(statement), fields(values), u16(0)]));
   },
   describePortal(name) {
     return frame(F.DESCRIBE, Buffer.concat([Buffer.from([0x50]), str(name)]));
+  },
+  describeStatement(name) {
+    return frame(F.DESCRIBE, Buffer.concat([Buffer.from([0x53]), str(name)]));
+  },
+  closeStatement(name) {
+    return frame(F.CLOSE, Buffer.concat([Buffer.from([0x53]), str(name)]));
   },
   execute(portal, maxRows) {
     return frame(F.EXECUTE, Buffer.concat([str(portal), u32(maxRows || 0)]));
@@ -197,6 +211,9 @@ class Reader {
     this.pos += n;
     return s;
   }
+  skip(n) {
+    this.pos += n;
+  }
   rest() {
     const b = this.buf.subarray(this.pos);
     this.pos = this.buf.length;
@@ -227,6 +244,7 @@ module.exports = {
   F,
   AUTH,
   TYPE_TAGS,
+  ARRAY_OF,
   typeName,
   encode,
   Reader,

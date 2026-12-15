@@ -1,89 +1,13 @@
 'use strict';
 
 // Integration tests for the nusadb Node driver against a real server.
-// Run: node drivers/node/test/test.js  (after `cargo build -p nusadb-server`).
+// Run: NUSADB_TEST_IMAGE=nusadb/nusadb:latest node test/test.js  (see server.js).
 
 const assert = require('assert');
 const net = require('net');
-const path = require('path');
-const fs = require('fs');
-const os = require('os');
-const { spawn } = require('child_process');
 
 const { connect, Pool, NusaError } = require('../src/index');
-
-const REPO_ROOT = path.resolve(__dirname, '..', '..', '..');
-
-function serverBinary() {
-  const bases = [];
-  if (process.env.CARGO_TARGET_DIR) bases.push(process.env.CARGO_TARGET_DIR);
-  bases.push(path.join(REPO_ROOT, 'target'));
-  const names = process.platform === 'win32' ? ['nusadb-server.exe'] : ['nusadb-server'];
-  for (const base of bases) {
-    for (const profile of ['debug', 'release']) {
-      for (const name of names) {
-        const p = path.join(base, profile, name);
-        if (fs.existsSync(p)) return p;
-      }
-    }
-  }
-  return null;
-}
-
-function freePort() {
-  return new Promise((resolve, reject) => {
-    const srv = net.createServer();
-    srv.listen(0, '127.0.0.1', () => {
-      const { port } = srv.address();
-      srv.close(() => resolve(port));
-    });
-    srv.on('error', reject);
-  });
-}
-
-function waitReady(port, deadlineMs = 15000) {
-  const start = Date.now();
-  return new Promise((resolve, reject) => {
-    const tryOnce = () => {
-      const sock = net.connect({ host: '127.0.0.1', port }, () => {
-        sock.destroy();
-        resolve();
-      });
-      sock.on('error', () => {
-        sock.destroy();
-        if (Date.now() - start > deadlineMs) reject(new Error('server not ready'));
-        else setTimeout(tryOnce, 100);
-      });
-    };
-    tryOnce();
-  });
-}
-
-async function startServer(extraArgs = []) {
-  const bin = serverBinary();
-  if (!bin) {
-    console.log('SKIP: nusadb-server binary not found; run `cargo build -p nusadb-server`');
-    process.exit(0);
-  }
-  const port = await freePort();
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nusadb-node-'));
-  const child = spawn(bin, ['--listen', `127.0.0.1:${port}`, '--data-dir', dir, ...extraArgs], {
-    stdio: 'ignore',
-    env: { ...process.env, RUST_LOG: 'error' },
-  });
-  await waitReady(port);
-  return {
-    port,
-    stop() {
-      child.kill();
-      try {
-        fs.rmSync(dir, { recursive: true, force: true });
-      } catch (_e) {
-        // ignore
-      }
-    },
-  };
-}
+const { startServer } = require('./server');
 
 const tests = [];
 function test(name, fn) {
@@ -395,6 +319,229 @@ test('backend key captured', async (server) => {
   await conn.close();
 });
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Reject instead of hanging the suite. */
+function within(ms, promise) {
+  let timer;
+  const limit = new Promise((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error(`no answer within ${ms} ms`)), ms);
+  });
+  return Promise.race([promise, limit]).finally(() => clearTimeout(timer));
+}
+
+test('concurrent queries on one connection keep their own results', async (server) => {
+  const conn = await connect({ port: server.port, user: 'u' });
+  const values = Array.from({ length: 20 }, (_, n) => n);
+  const plain = await Promise.all(values.map((n) => conn.query(`SELECT ${n} AS v`)));
+  assert.deepStrictEqual(plain.map((r) => r.rows), values.map((n) => [[n]]));
+  const bound = await Promise.all(values.map((n) => conn.query('SELECT $1 AS v', [n])));
+  assert.deepStrictEqual(bound.map((r) => r.rows), values.map((n) => [[n]]));
+
+  // A failure stays with the query that caused it.
+  const mixed = await Promise.allSettled([
+    conn.query('SELECT 1'),
+    conn.query('SELECT nope'),
+    conn.query('SELECT 3'),
+  ]);
+  assert.deepStrictEqual(mixed.map((r) => r.status), ['fulfilled', 'rejected', 'fulfilled']);
+  assert.strictEqual(mixed[1].reason.code, '42703');
+  assert.deepStrictEqual(mixed[2].value.rows, [[3]]);
+  await conn.close();
+});
+
+test('a text parameter stays text', async (server) => {
+  const conn = await connect({ port: server.port, user: 'u' });
+  await conn.query('CREATE TABLE node_text (id INT NOT NULL, t TEXT, v VARCHAR(40), n NUMERIC(30,2), j JSON)');
+  const texts = ['00123', '1e5', '1.50', '-7', 't', 'true', 'NaN', 'inf', ' 5 ', '', 'plain'];
+  const stmt = await conn.prepare('INSERT INTO node_text (id, t, v) VALUES ($1, $2, $3)');
+  for (const [id, text] of texts.entries()) {
+    await conn.query('INSERT INTO node_text (id, t, v) VALUES ($1, $2, $3)', [id, text, text]);
+    await stmt.execute([id + 100, text, text]);
+    const res = await conn.query('SELECT t, v FROM node_text WHERE t = $1 ORDER BY id', [text]);
+    assert.deepStrictEqual(res.rows, [[text, text], [text, text]], JSON.stringify(text));
+  }
+  // A decimal given as text keeps every digit.
+  await conn.query('INSERT INTO node_text (id, n) VALUES ($1, $2)', [200, '12345678901234567890.12']);
+  const res = await conn.query('SELECT n FROM node_text WHERE id = 200');
+  assert.deepStrictEqual(res.rows, [['12345678901234567890.12']]);
+  await conn.close();
+});
+
+test('a numeric text still works where a number is expected', async (server) => {
+  const conn = await connect({ port: server.port, user: 'u' });
+  await conn.query('CREATE TABLE node_num (id INT NOT NULL, f FLOAT, ok BOOL)');
+  await conn.query('INSERT INTO node_num VALUES ($1, $2, $3)', ['5', '1.5', 'true']);
+  assert.deepStrictEqual((await conn.query('SELECT id, f, ok FROM node_num WHERE id = $1', ['5'])).rows,
+    [[5, 1.5, true]]);
+  assert.deepStrictEqual((await conn.query('SELECT $1 + 1', ['5'])).rows, [[6]]);
+  assert.deepStrictEqual((await conn.query('SELECT abs($1)', ['-5'])).rows.length, 1);
+  await conn.query('UPDATE node_num SET id = id + $1', ['2']);
+  assert.deepStrictEqual((await conn.query('SELECT id FROM node_num')).rows, [[7]]);
+  await conn.close();
+});
+
+test('Date parameters', async (server) => {
+  const conn = await connect({ port: server.port, user: 'u' });
+  await conn.query('CREATE TABLE node_dates (id INT NOT NULL, tz TIMESTAMPTZ, ts TIMESTAMP, d DATE)');
+  const when = new Date('2026-01-02T03:04:05.678Z');
+  const day = new Date('2026-01-02');
+  await conn.query('INSERT INTO node_dates VALUES (1, $1, $2, $3)', [when, when, day]);
+  const stmt = await conn.prepare('INSERT INTO node_dates VALUES (2, $1, $2, $3)');
+  await stmt.execute([when, when, day]);
+  const res = await conn.query('SELECT tz, ts, d FROM node_dates ORDER BY id');
+  assert.deepStrictEqual(res.rows, [[when, when, day], [when, when, day]]);
+  const text = await conn.query('SELECT CAST(tz AS TEXT), CAST(d AS TEXT) FROM node_dates WHERE id = 1');
+  assert.deepStrictEqual(text.rows, [['2026-01-02 03:04:05.678+00', '2026-01-02']]);
+  const found = await conn.query('SELECT count(*) FROM node_dates WHERE tz = $1 AND ts = $2', [when, when]);
+  assert.deepStrictEqual(found.rows, [[2]]);
+  await assert.rejects(() => conn.query('SELECT $1', [new Date('nope')]), /invalid Date/);
+  assert.strictEqual((await conn.query('SELECT 1')).rowCount, 1);
+  await conn.close();
+});
+
+test('array, object and big integer parameters', async (server) => {
+  const conn = await connect({ port: server.port, user: 'u' });
+  await conn.query('CREATE TABLE node_arr (id INT NOT NULL, a INT[], t TEXT[], j JSON, b BIGINT)');
+  const words = ['a,b', 'say "hi"', 'back\\slash', null, '', 'NULL', '{x}'];
+  await conn.query('INSERT INTO node_arr VALUES ($1, $2, $3, $4, $5)',
+    [1, [1, null, 3], words, { k: [1, 'x'] }, 9007199254740993n]);
+  await conn.query('INSERT INTO node_arr VALUES ($1, $2, $3, $4, $5)', [2, [], [], [1, 'two'], 1n]);
+  const res = await conn.query('SELECT a, t, j, b FROM node_arr ORDER BY id');
+  assert.deepStrictEqual(res.rows, [
+    [['1', null, '3'], words, { k: [1, 'x'] }, 9007199254740993n],
+    [[], [], [1, 'two'], 1],
+  ]);
+  // An object with a text form of its own, such as a decimal, binds as that text.
+  class Decimal { toString() { return '7'; } }
+  await conn.query('UPDATE node_arr SET b = $1 WHERE id = 2', [new Decimal()]);
+  assert.deepStrictEqual((await conn.query('SELECT b FROM node_arr WHERE id = 2')).rows, [[7]]);
+  await conn.close();
+});
+
+test('several statements in one query', async (server) => {
+  const conn = await connect({ port: server.port, user: 'u' });
+  const res = await conn.query('SELECT 1 AS a; SELECT 2 AS b, 3 AS c');
+  assert.deepStrictEqual([res.columns, res.rows, res.rowCount], [['b', 'c'], [[2, 3]], 1]);
+  assert.deepStrictEqual(res.results.map((r) => [r.columns, r.rows]), [[['a'], [[1]]], [['b', 'c'], [[2, 3]]]]);
+  assert.strictEqual((await conn.query('SELECT 1')).results, undefined);
+  await conn.close();
+});
+
+test('COPY through query() is refused and the connection survives', async (server) => {
+  const conn = await connect({ port: server.port, user: 'u' });
+  await conn.query('CREATE TABLE node_copy_q (id INT NOT NULL)');
+  await assert.rejects(() => within(5000, conn.query('COPY node_copy_q FROM STDIN')), /copyIn/);
+  await assert.rejects(() => within(5000, conn.query('COPY node_copy_q TO STDOUT')), /copyOut/);
+  assert.deepStrictEqual((await conn.query('SELECT count(*) FROM node_copy_q')).rows, [[0]]);
+  await conn.close();
+});
+
+test('commit() of a failed transaction rejects', async (server) => {
+  const conn = await connect({ port: server.port, user: 'u', autocommit: false });
+  await conn.query('CREATE TABLE node_failed_tx (id INT NOT NULL)');
+  await conn.commit();
+  await conn.query('INSERT INTO node_failed_tx VALUES (1)');
+  await assert.rejects(() => conn.query('SELECT nope'));
+  await assert.rejects(() => conn.commit(), (e) => e instanceof NusaError && e.code === '25P02');
+  // The connection goes on with a new transaction.
+  await conn.query('INSERT INTO node_failed_tx VALUES (2)');
+  await conn.commit();
+  assert.deepStrictEqual((await conn.query('SELECT id FROM node_failed_tx')).rows, [[2]]);
+  await conn.close();
+});
+
+test('poll() waits while other statements run', async (server) => {
+  const conn = await connect({ port: server.port, user: 'u' });
+  await conn.listen('node_wait');
+  const waiting = conn.poll(null);
+  assert.deepStrictEqual((await within(5000, conn.query('SELECT 1'))).rows, [[1]]);
+  await conn.notify('node_wait', 'now');
+  assert.strictEqual((await within(5000, waiting)).payload, 'now');
+  const abandoned = conn.poll(null);
+  await conn.close();
+  await assert.rejects(() => within(5000, abandoned), /closed/);
+});
+
+test('connectTimeout', async () => {
+  const silent = net.createServer(() => {});
+  await new Promise((resolve) => silent.listen(0, '127.0.0.1', resolve));
+  await assert.rejects(
+    () => within(5000, connect({ port: silent.address().port, connectTimeout: 200 })),
+    { code: 'ETIMEDOUT' }
+  );
+  silent.close();
+  await assert.rejects(() => connect('nusadb://u@127.0.0.1/nusadb'), TypeError);
+});
+
+test('the pool hands over a clean session', async (server) => {
+  const pool = new Pool({ maxSize: 1, port: server.port, user: 'u' });
+  const path = await pool.withConnection(async (c) => {
+    await c.query('CREATE TABLE node_pool_clean (id INT NOT NULL)');
+    return (await c.query('SHOW search_path')).rows;
+  });
+  let pid;
+  await assert.rejects(() => pool.withConnection(async (c) => {
+    pid = c.backendKey.pid;
+    await c.query('SET search_path = nowhere');
+    await c.listen('node_pool_chan');
+    await c.query('BEGIN');
+    await c.query('INSERT INTO public.node_pool_clean VALUES (1)');
+    throw new Error('work failed');
+  }), /work failed/);
+  await pool.withConnection(async (c) => {
+    assert.strictEqual(c.backendKey.pid, pid, 'the connection is reused, not replaced');
+    assert.deepStrictEqual((await c.query('SHOW search_path')).rows, path);
+    assert.deepStrictEqual((await c.query('SELECT count(*) FROM node_pool_clean')).rows, [[0]]);
+    await c.notify('node_pool_chan', 'x');
+    assert.strictEqual(await c.poll(200), null);
+  });
+  await pool.close();
+});
+
+test('the pool replaces a dead connection', async (server) => {
+  const pool = new Pool({ maxSize: 1, port: server.port, user: 'u' });
+  const query = () => pool.withConnection((c) => c.query('SELECT 1'));
+  // Lost while in use, with another caller already waiting.
+  const conn = await pool.acquire();
+  const waiting = within(5000, query());
+  conn._socket.destroy();
+  pool.release(conn);
+  assert.deepStrictEqual((await waiting).rows, [[1]]);
+  // Lost while idle.
+  pool._idle[0]._socket.destroy();
+  await sleep(50);
+  assert.deepStrictEqual((await within(5000, query())).rows, [[1]]);
+  await pool.close();
+});
+
+test('the pool frees its waiters', async (server) => {
+  const pool = new Pool({ maxSize: 1, port: server.port, user: 'u' });
+  const conn = await pool.acquire();
+  const waiting = assert.rejects(() => within(5000, pool.acquire()), /pool is closed/);
+  await pool.close();
+  await waiting;
+  pool.release(conn);
+  assert.strictEqual(conn.isOpen, false, 'a connection released after close() is closed');
+
+  // A second release must not put the connection in twice.
+  const twice = new Pool({ maxSize: 2, port: server.port, user: 'u' });
+  const c = await twice.acquire();
+  twice.release(c);
+  twice.release(c);
+  assert.strictEqual(twice.idleCount, 1);
+  await twice.close();
+
+  // Every caller hears that the server cannot be reached.
+  const closed = net.createServer();
+  await new Promise((resolve) => closed.listen(0, '127.0.0.1', resolve));
+  const { port } = closed.address();
+  await new Promise((resolve) => closed.close(resolve));
+  const unreachable = new Pool({ maxSize: 1, port });
+  const both = await within(5000, Promise.allSettled([unreachable.acquire(), unreachable.acquire()]));
+  assert.deepStrictEqual(both.map((r) => r.reason.code), ['ECONNREFUSED', 'ECONNREFUSED']);
+});
+
 async function runTrust() {
   const server = await startServer();
   let failures = 0;
@@ -412,7 +559,7 @@ async function runTrust() {
 }
 
 async function runScram() {
-  const server = await startServer(['--auth-user', 'alice:secret']);
+  const server = await startServer({ user: 'alice', password: 'secret' });
   let failures = 0;
   try {
     const conn = await connect({ port: server.port, user: 'alice', database: 'nusadb', password: 'secret' });
