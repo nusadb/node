@@ -390,6 +390,13 @@ function catalogType(type) {
   return t.endsWith(']') ? 'array' : CATALOG_TYPES[t] || t;
 }
 
+/** Whether a model column is `NOT NULL` in the database, which a key, identity or serial column always is. */
+function isNotNull(spec) {
+  return Boolean(
+    spec.notNull || spec.primaryKey || spec.identity || /^(small|big)?serial$/i.test(String(spec.type).trim())
+  );
+}
+
 /** A column's declared type name, accepting either `'int'` or `{ type: 'int', ... }`. */
 function specType(spec) {
   return typeof spec === 'string' ? spec : spec.type;
@@ -1347,12 +1354,12 @@ class Model {
 
   /**
    * Compare the model's declared columns against the live table via `information_schema` (NORM-v3,
-   * R43-B.04). Returns `{ exists, missing, extra, mismatched }`: `missing` are model columns absent
+   * R43-B.04). Returns `{ exists, missing, extra, mismatched, mismatchedNotNull, missingIndexes }`: `missing` are model columns absent
    * from the table (candidates for `ADD COLUMN`), `extra` are live columns not in the model,
-   * `mismatched` are columns whose live `data_type` differs from the model's, and `missingIndexes`
-   * names the declared indexes the table lacks. Only additive changes
-   * are ever generated automatically (see {@link migrationPlan}); drops and type changes are
-   * reported for a human to decide, since they can lose data.
+   * `mismatched` are columns whose live `data_type` differs from the model's, `mismatchedNotNull` are
+   * columns that are `NOT NULL` on one side only, and `missingIndexes` names the declared indexes the
+   * table lacks. Only additive changes are ever generated automatically (see {@link migrationPlan});
+   * the others are reported for a human to decide, since they can lose data or fail on stored rows.
    */
   async diffSchema() {
     // Without a schema, the table is the one its bare name finds: in the current schema or `public`.
@@ -1372,12 +1379,18 @@ class Model {
     }
     const missing = [];
     const mismatched = [];
+    const mismatchedNotNull = [];
     for (const [name, spec] of this._specs()) {
       const col = live.get(name);
       if (!col) {
         missing.push({ name, spec });
-      } else if (col.dataType !== catalogType(spec.type)) {
+        continue;
+      }
+      if (col.dataType !== catalogType(spec.type)) {
         mismatched.push({ name, modelType: catalogType(spec.type), liveType: col.dataType });
+      }
+      if (col.nullable === isNotNull(spec)) {
+        mismatchedNotNull.push({ name, modelNotNull: isNotNull(spec), liveNotNull: !col.nullable });
       }
     }
     const extra = [...live.keys()].filter(
@@ -1392,7 +1405,7 @@ class Model {
       const present = new Set(found.rows.map((row) => String(row[0])));
       missingIndexes = missingIndexes.filter((name) => !present.has(name));
     }
-    return { exists: live.size > 0, missing, extra, mismatched, missingIndexes };
+    return { exists: live.size > 0, missing, extra, mismatched, mismatchedNotNull, missingIndexes };
   }
 
   /**
@@ -1402,8 +1415,9 @@ class Model {
    * default is added **nullable** on an existing table (it would fail on a populated one); the
    * `relaxedNotNull` list names those so a follow-up backfill + constraint can be done deliberately.
    * `unsupported` names the missing identity columns, which cannot be added to an existing table.
-   * Drops (`diff.extra`) and type changes (`diff.mismatched`) are never emitted, and constraints and
-   * defaults of columns that exist are not compared. Returns `{ statements, diff, relaxedNotNull,
+   * Drops (`diff.extra`), type changes (`diff.mismatched`) and `NOT NULL` changes
+   * (`diff.mismatchedNotNull`) are never emitted, and the other constraints and the defaults of columns
+   * that exist are not compared. Returns `{ statements, diff, relaxedNotNull,
    * unsupported }`.
    */
   async migrationPlan() {

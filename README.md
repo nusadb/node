@@ -1,7 +1,7 @@
 # nusadb — Node.js / TypeScript driver for NusaDB
 
 A zero-dependency Node.js driver (with first-class TypeScript typings) that speaks
-the [Nusa Wire Protocol](../../docs/wire-protocol.md) (`PROTOCOL_VERSION 1.4`)
+the [Nusa Wire Protocol](https://github.com/nusadb/nusadb/blob/master/docs/wire-protocol.md) (`PROTOCOL_VERSION 1.4`)
 directly over a socket. SCRAM-SHA-256 uses Node's built-in `crypto`.
 
 ## Install
@@ -298,6 +298,10 @@ NUSADB_TEST_IMAGE=nusadb/nusadb:latest npm test
 The tests run against a real server: a container of `NUSADB_TEST_IMAGE` (this needs Docker), or
 without it a `nusadb-server` binary from a surrounding NusaDB source tree, honouring
 `CARGO_TARGET_DIR`.
+
+## Changes
+
+See the [changelog](https://github.com/nusadb/node/blob/master/CHANGELOG.md).
 
 ## License
 

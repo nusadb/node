@@ -146,6 +146,8 @@ async function main(): Promise<void> {
   // schema auto-diff.
   const sql: string = User.createTableSql({ ifNotExists: true });
   const diff: SchemaDiff = await User.diffSchema();
+  const looser: string[] = diff.mismatchedNotNull.filter((c) => c.modelNotNull && !c.liveNotNull).map((c) => c.name);
+  void looser;
   const plan: MigrationPlan = await User.migrationPlan();
   const synced: SyncResult = await User.syncSchema();
   const exists: boolean = diff.exists;

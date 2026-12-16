@@ -307,7 +307,7 @@ const Users = orm.model('app_user', {
 });
 
 const diff = await Users.diffSchema();
-// { exists, missing: [{ name: 'email', spec }], extra: [], mismatched: [], missingIndexes: [] }
+// { exists, missing: [{ name: 'email', spec }], extra: [], mismatched: [], mismatchedNotNull: [], missingIndexes: [] }
 
 const plan = await Users.migrationPlan();
 // { statements: ['ALTER TABLE "app_user" ADD COLUMN "email" TEXT'], diff, relaxedNotNull: [], unsupported: [] }
@@ -316,12 +316,14 @@ await Users.syncSchema();  // applies the plan (CREATE TABLE if absent, else ADD
 ```
 
 Only **additive** changes are generated: a `CREATE TABLE` when the table is absent, or an
-`ADD COLUMN` per missing column, and a `CREATE INDEX` per missing index. Dropped columns (`diff.extra`) and type changes (`diff.mismatched`)
-are **reported, never applied** — they can lose data, so they are left for a human to handle. A
+`ADD COLUMN` per missing column, and a `CREATE INDEX` per missing index. Dropped columns (`diff.extra`), type changes (`diff.mismatched`)
+and columns that are `NOT NULL` on one side only (`diff.mismatchedNotNull`) are **reported, never
+applied** — they can lose data or fail on stored rows, so they are left for a human to handle. A
 missing `NOT NULL` column without a default is added nullable on an existing table (a `NOT NULL` add
-would fail on a populated table) and named in `relaxedNotNull` for a deliberate backfill. A missing
-identity column cannot be added to an existing table and is named in `unsupported`. Constraints and
-defaults of columns that exist are not compared.
+would fail on a populated table) and named in `relaxedNotNull` for a deliberate backfill, after which
+`ALTER TABLE ... ALTER COLUMN ... SET NOT NULL` completes it. A missing identity column cannot be added to
+an existing table and is named in `unsupported`. The other constraints and the defaults of columns that
+exist are not compared.
 
 ## Scope
 
@@ -376,6 +378,10 @@ with limit, update, delete, a committed + rolled-back transaction, where-operato
 relations (eager `include` + lazy `loadRelated` for `belongsTo`/`hasMany`/`hasOne`), bulk inserts and upserts,
 schemas, isolation levels, a connection pool, row locks, streaming, cancelling, migrations
 (`migrate`/`rollback`/idempotent/`status`), and schema auto-diff (`diffSchema`/`syncSchema`).
+
+## Changes
+
+See the [changelog](https://github.com/nusadb/node/blob/master/CHANGELOG.md).
 
 ## License
 
