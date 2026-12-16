@@ -4,7 +4,7 @@
 // `select().all()` resolves to `User[]`, `first()` to `User | null`, and so on. The runtime is
 // plain JavaScript; these declarations add no behavior.
 
-import type { Connection, ConnectOptions, Param, QueryResult } from 'nusadb';
+import type { Connection, ConnectOptions, Param, Pool, PoolOptions, QueryResult } from 'nusadb';
 
 /** Default row shape when a model is not parameterized. */
 export type Row = Record<string, unknown>;
@@ -32,10 +32,12 @@ export type Condition<V = unknown> = V | Operators<V>;
 /**
  * A `where` map keyed by the row's columns (every entry optional), plus optional `$or`/`$and` group
  * keys whose value is an array of nested clauses combined with `OR`/`AND`. An empty `$or` matches
- * nothing.
+ * nothing. With a join, `'table.column'` names a column of either table.
  */
 export type WhereClause<T> = {
   [K in keyof T]?: Condition<T[K]>;
+} & {
+  [qualified: `${string}.${string}`]: Condition<any>;
 } & {
   $or?: WhereClause<T>[];
   $and?: WhereClause<T>[];
@@ -60,11 +62,70 @@ export type ColumnTypeName =
   | 'json'
   | (string & {});
 
+/** A piece of SQL to be used as it is; made by {@link sql}. */
+export declare class SqlExpression {
+  readonly text: string;
+  private constructor(text: string);
+}
+
+/** Mark SQL to be used as it is, such as the column default `sql('now()')`. Never pass user input. */
+export declare function sql(text: string): SqlExpression;
+
+export type ForeignKeyAction = 'no action' | 'restrict' | 'cascade' | 'set null' | 'set default';
+
+/** The column a foreign key refers to. */
+export interface Reference {
+  table: string | Model<any>;
+  /** The schema of `table` when that is a name; a model brings its own. */
+  schema?: string;
+  /** `'id'` by default. */
+  column?: string;
+  onDelete?: ForeignKeyAction;
+  onUpdate?: ForeignKeyAction;
+}
+
 /** A column definition for `model()` / `createTable()`. */
 export interface ColumnSpec {
   type: ColumnTypeName;
   notNull?: boolean;
   primaryKey?: boolean;
+  /** Let the server number the rows: `true` is `'always'`, which refuses an explicit value. */
+  identity?: boolean | 'always' | 'by default';
+  /** A literal value, or an expression made with {@link sql}. */
+  default?: string | number | bigint | boolean | null | SqlExpression | readonly unknown[] | { readonly [key: string]: unknown };
+  unique?: boolean;
+  /** A foreign key: a model, a table name (both to the column `id`), or a {@link Reference}. */
+  references?: string | Model<any> | Reference;
+  index?: boolean;
+}
+
+export interface IndexSpec {
+  columns: string[];
+  unique?: boolean;
+  /** By default made of the schema, the table and the columns. */
+  name?: string;
+}
+
+/** Options of `model()`. */
+export interface ModelOptions {
+  /** The schema of the table; without it, the server looks the bare name up. */
+  schema?: string;
+  /** Unique constraints over several columns. */
+  unique?: string[][];
+  indexes?: IndexSpec[];
+}
+
+/** Options of `upsert()` and `upsertMany()`. */
+export interface UpsertOptions<T = Row> {
+  /** The column(s) of the primary key or unique constraint that decides; by default the model's primary key. */
+  on?: (keyof T & string) | Array<keyof T & string>;
+  /** The column(s) to overwrite in a stored row; by default all others given, with `[]` none. */
+  update?: (keyof T & string) | Array<keyof T & string>;
+}
+
+export interface TransactionOptions {
+  isolation?: 'read uncommitted' | 'read committed' | 'repeatable read' | 'serializable';
+  readOnly?: boolean;
 }
 
 /** The `{ column: type }` map: a type name or a full spec per column. */
@@ -86,15 +147,19 @@ export interface SchemaDiff {
   extra: string[];
   /** Columns whose live type differs from the model's (never auto-altered). */
   mismatched: Array<{ name: string; modelType: string; liveType: string }>;
+  /** Names of the declared indexes the table lacks. */
+  missingIndexes: string[];
 }
 
 /** The additive migration plan for a model (`Model.migrationPlan`). */
 export interface MigrationPlan {
-  /** The `CREATE TABLE` / `ADD COLUMN` statements to run (additive only). */
+  /** The `CREATE TABLE` / `ADD COLUMN` / `CREATE INDEX` statements to run (additive only). */
   statements: string[];
   diff: SchemaDiff;
-  /** Names of missing `NOT NULL` columns added nullable (a `NOT NULL` add would fail on a populated table). */
+  /** Names of missing `NOT NULL` columns without a default, added nullable (a `NOT NULL` add would fail on a populated table). */
   relaxedNotNull: string[];
+  /** Names of missing identity columns, which cannot be added to an existing table. */
+  unsupported: string[];
 }
 
 /** The result of applying a migration plan (`Model.syncSchema`). */
@@ -103,14 +168,21 @@ export interface SyncResult {
   applied: string[];
   diff: SchemaDiff;
   relaxedNotNull: string[];
+  unsupported: string[];
 }
+
+/** A column to select: its name, or `{ alias: name }`. */
+export type ProjectedColumn<T = Row> = keyof T | string | { [alias: string]: string };
 
 /** Reads. `all()` returns every matching row; `first()` one (or `null`); `count()` a number. */
 export declare class SelectBuilder<T = Row> {
   /** Keep the rows matching this clause; a further call narrows the result (`AND`). */
   where(eq: WhereClause<T>): this;
-  /** Restrict the projection (varargs or an array); pair with `.join()` to avoid name collisions. */
-  columns(...cols: Array<keyof T | string | Array<keyof T | string>>): this;
+  /**
+   * Restrict the projection (varargs or an array). With `.join()`, `'table.column'` names a column of
+   * either table and an object renames it: `.columns('pet.name', { owner: 'account.name' })`.
+   */
+  columns(...cols: Array<ProjectedColumn<T> | Array<ProjectedColumn<T>>>): this;
   /** Project raw SQL expressions verbatim (aggregates / computed columns under `.groupBy()`). */
   selectRaw(...exprs: Array<string | string[]>): this;
   /** Emit `SELECT DISTINCT`. */
@@ -130,16 +202,19 @@ export declare class SelectBuilder<T = Row> {
   intersect(other: SelectBuilder<any>): this;
   /** Rows in this query but not `other` (`EXCEPT`). */
   except(other: SelectBuilder<any>): this;
-  /** `INNER JOIN <table> ON <on>`; `on` is a raw SQL fragment of table-qualified column references. */
-  join(table: string, on: string): this;
+  /**
+   * `INNER JOIN <table> ON <on>`; `table` is a name or a model, `on` a raw SQL fragment of
+   * table-qualified column references.
+   */
+  join(table: string | Model<any>, on: string): this;
   /** `LEFT JOIN <table> ON <on>` (see {@link join}). */
-  leftJoin(table: string, on: string): this;
+  leftJoin(table: string | Model<any>, on: string): this;
   /** `RIGHT JOIN <table> ON <on>` (see {@link join}). */
-  rightJoin(table: string, on: string): this;
+  rightJoin(table: string | Model<any>, on: string): this;
   /** `FULL JOIN <table> ON <on>` (see {@link join}). */
-  fullJoin(table: string, on: string): this;
+  fullJoin(table: string | Model<any>, on: string): this;
   /** `CROSS JOIN <table>` (cartesian product; no `ON`). */
-  crossJoin(table: string): this;
+  crossJoin(table: string | Model<any>): this;
   orderBy(column: keyof T | string, direction?: Direction): this;
   limit(n: number): this;
   offset(n: number): this;
@@ -188,18 +263,29 @@ export interface DeleteBuilder<T = Row> extends Promise<T[]> {
 /** A table mapping. Parameterize with the row shape: `orm.model<User>('app_user')`. */
 export declare class Model<T = Row> {
   readonly table: string;
+  readonly schema: string | null;
   readonly columns: Columns;
   select(): SelectBuilder<T>;
+  /** Insert one row; a column left out gets its default. */
   insert(data: Partial<T> | Record<string, Param>): InsertBuilder<T>;
+  /** Insert an array of rows, all of them or none, and return them in order. */
+  insertMany(rows: ReadonlyArray<Partial<T> | Record<string, Param>>): Promise<T[]>;
+  /** Insert a row, or update the stored one with the same key; `null` when that is left as it is. */
+  upsert(data: Partial<T> | Record<string, Param>, options?: UpsertOptions<T>): InsertBuilder<T>;
+  /** The same for an array of rows with the same columns; resolves to the rows written. */
+  upsertMany(rows: ReadonlyArray<Partial<T> | Record<string, Param>>, options?: UpsertOptions<T>): Promise<T[]>;
   update(data: Partial<T> | Record<string, Param>): UpdateBuilder<T>;
   delete(): DeleteBuilder<T>;
   /** The `CREATE TABLE` SQL for this model's columns. */
   createTableSql(options?: { ifNotExists?: boolean }): string;
+  /** The `CREATE INDEX` statements for this model's indexes. */
+  createIndexSql(options?: { ifNotExists?: boolean }): string[];
+  /** Create the table with its indexes. */
   createTable(options?: { ifNotExists?: boolean }): Promise<void>;
   dropTable(options?: { ifExists?: boolean }): Promise<void>;
   /** Compare the model's columns against the live table via `information_schema`. */
   diffSchema(): Promise<SchemaDiff>;
-  /** The additive statements (CREATE / ADD COLUMN) to align the live table with the model. */
+  /** The additive statements (CREATE / ADD COLUMN / CREATE INDEX) to align the live table with the model. */
   migrationPlan(): Promise<MigrationPlan>;
   /** Apply the additive migration plan; a no-op when the table already matches. */
   syncSchema(): Promise<SyncResult>;
@@ -213,18 +299,25 @@ export declare class Model<T = Row> {
   loadRelated<R extends T | T[]>(rowsOrRow: R, name: string): Promise<R>;
 }
 
-/** The ORM, bound to one NusaDB connection. */
+/** The ORM, on one NusaDB connection or on a pool of them. */
 export declare class Orm {
+  constructor(source: Connection | Pool);
+  /** The connection. An `Orm` on a pool has one only inside a transaction, and throws otherwise. */
   readonly conn: Connection;
+  /** The pool, or `null` for an `Orm` on one connection. */
+  readonly pool: Pool | null;
   static connect(options?: ConnectOptions): Promise<Orm>;
-  model<T = Row>(table: string, columns?: Columns): Model<T>;
+  /** An `Orm` on a pool: statements and transactions run at the same time, each on its own connection. */
+  static pool(options?: PoolOptions): Orm;
+  model<T = Row>(table: string, columns?: Columns, options?: ModelOptions): Model<T>;
   /** Run a raw SQL statement (escape hatch); returns the underlying driver result. */
   raw(sql: string, params?: Param[]): Promise<QueryResult>;
   /**
    * Run `work` in a transaction: COMMIT on success, ROLLBACK if it throws. Inside another transaction
-   * it is a savepoint of that one; while an unrelated one is open on the connection, it waits.
+   * it is a savepoint of that one, which sets the options. Without a pool, it waits while an unrelated
+   * one is open on the connection.
    */
-  transaction<R>(work: (tx: Orm) => Promise<R>): Promise<R>;
+  transaction<R>(work: (tx: Orm) => Promise<R>, options?: TransactionOptions): Promise<R>;
   close(): Promise<void>;
 }
 

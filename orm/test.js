@@ -4,7 +4,8 @@
 // Run: NUSADB_TEST_IMAGE=nusadb/nusadb:latest node orm/test.js  (see ../test/server.js).
 
 const assert = require('assert');
-const { Orm, Migrator } = require('./index');
+const { AsyncResource } = require('async_hooks');
+const { Orm, Migrator, sql } = require('./index');
 const { startServer } = require('../test/server');
 
 let passed = 0;
@@ -19,6 +20,10 @@ async function run(name, fn) {
     console.error(`FAIL - ${name}\n      ${err && err.stack ? err.stack : err}`);
   }
 }
+
+// Calls made through this run outside of any transaction of their caller.
+const outside = new AsyncResource('test');
+const callOutside = (fn) => outside.runInAsyncScope(fn);
 
 (async () => {
   const server = await startServer();
@@ -682,6 +687,314 @@ async function run(name, fn) {
     );
 
     await Thing.dropTable();
+  });
+
+  await run('insertMany inserts all rows or none', async () => {
+    const Many = orm.model('many', {
+      id: { type: 'int', primaryKey: true, identity: true },
+      n: { type: 'int', default: 5, unique: true },
+      s: 'text',
+      f: 'float',
+    });
+    await Many.createTable();
+    const rows = await Many.insertMany([{ n: 1, s: 'a' }, { s: '007', f: 1.5 }, { n: null, f: 2 }]);
+    assert.deepStrictEqual(rows, [
+      { id: 1, n: 1, s: 'a', f: null },
+      { id: 2, n: 5, s: '007', f: 1.5 }, // a column left out gets its default
+      { id: 3, n: null, s: null, f: 2 },
+    ]);
+    assert.deepStrictEqual(await Many.insertMany([]), []);
+    await assert.rejects(async () => Many.insertMany({ n: 1 }), /have to be an array/);
+    await Many.delete().all();
+    const defaults = await Many.insert({});
+    assert.strictEqual(defaults.n, 5);
+    await Many.dropTable();
+
+    // More rows than fit in one statement, in order.
+    const Bulk = orm.model('bulk', { n: { type: 'int', primaryKey: true }, s: 'text' });
+    await Bulk.createTable();
+    const large = Array.from({ length: 12000 }, (_, i) => ({ n: i, s: `row ${i}` }));
+    const inserted = await Bulk.insertMany(large);
+    assert.deepStrictEqual(inserted.map((r) => r.n), large.map((r) => r.n));
+    assert.strictEqual(await Bulk.select().count(), 12000);
+    // The last row fails, in a later statement than the first ones.
+    const failing = large.map((r) => ({ n: r.n + 20000 })).concat({ n: 1 });
+    await assert.rejects(async () => Bulk.insertMany(failing), (err) => err.code === '23505');
+    assert.strictEqual(await Bulk.select().count(), 12000);
+    await Bulk.dropTable();
+  });
+
+  await run('upsert inserts or updates by key', async () => {
+    const Stock = orm.model(
+      'stock',
+      { id: { type: 'int', primaryKey: true }, shop: 'int', sku: 'text', qty: { type: 'int', default: 9 } },
+      { unique: [['shop', 'sku']] }
+    );
+    await Stock.createTable();
+    assert.deepStrictEqual(await Stock.upsert({ id: 1, shop: 1, sku: 'a', qty: 3 }), {
+      id: 1, shop: 1, sku: 'a', qty: 3,
+    });
+    // What is not given stays as it is.
+    assert.strictEqual((await Stock.upsert({ id: 1, sku: 'b' })).qty, 3);
+    assert.strictEqual((await Stock.upsert({ id: 1, sku: 'c', qty: 8 }, { update: 'qty' })).sku, 'b');
+    // By another key than the primary one.
+    const byKey = await Stock.upsert({ id: 2, shop: 1, sku: 'b', qty: 4 }, { on: ['shop', 'sku'], update: ['qty'] });
+    assert.deepStrictEqual([byKey.id, byKey.qty], [1, 4]);
+    // `update: []` leaves a stored row alone.
+    assert.strictEqual(await Stock.upsert({ id: 1, qty: 100 }, { update: [] }), null);
+    const written = await Stock.upsertMany([{ id: 1, qty: 5 }, { id: 2, qty: 6 }]);
+    assert.deepStrictEqual(written.map((r) => [r.id, r.sku, r.qty]), [[1, 'b', 5], [2, null, 6]]);
+    assert.deepStrictEqual(await Stock.upsertMany([]), []);
+
+    // Leaving `qty` out of one row would reset its stored value to the default.
+    await assert.rejects(async () => Stock.upsertMany([{ id: 1, sku: 'z' }, { id: 2, qty: 1 }]), /same columns/);
+    await assert.rejects(async () => Stock.upsert({ qty: 1 }), /column 'id', which the data does not have/);
+    await assert.rejects(async () => Stock.upsert({ id: 1 }, { update: ['qty'] }), /column 'qty'/);
+    await assert.rejects(async () => orm.model('stock').upsert({ id: 1 }), /declares no primary key/);
+    assert.strictEqual((await Stock.select().where({ id: 1 }).first()).qty, 5);
+    await Stock.dropTable();
+  });
+
+  await run('createTable declares identity, defaults, keys and indexes', async () => {
+    const Team = orm.model('team', { id: { type: 'int', primaryKey: true, identity: true }, name: 'text' });
+    const Member = orm.model(
+      'member',
+      {
+        id: { type: 'bigint', primaryKey: true, identity: 'by default' },
+        team_id: { type: 'int', notNull: true, references: { table: Team, onDelete: 'cascade' }, index: true },
+        email: { type: 'text', unique: true },
+        role: { type: 'text', notNull: true, default: "it's" },
+        level: { type: 'numeric(5,2)', default: -1.5 },
+        active: { type: 'bool', default: false },
+        settings: { type: 'json', default: { a: [1] } },
+        joined: { type: 'timestamp', default: sql('now()') },
+        parent: { type: 'bigint', references: 'member' },
+      },
+      { unique: [['team_id', 'role']], indexes: [{ columns: ['role', 'level'] }, { columns: ['joined'], unique: true, name: 'by_join' }] }
+    );
+    await Team.createTable();
+    await Member.createTable();
+    const team = await Team.insert({ name: 'red' });
+    assert.strictEqual(team.id, 1);
+    await assert.rejects(async () => Team.insert({ id: 9, name: 'no' }), (err) => err.code === '428C9');
+    const member = await Member.insert({ id: 7, team_id: 1, email: 'a' });
+    assert.ok(member.joined instanceof Date);
+    assert.deepStrictEqual(
+      { ...member, joined: null },
+      { id: 7, team_id: 1, email: 'a', role: "it's", level: '-1.50', active: false, settings: { a: [1] }, joined: null, parent: null }
+    );
+    for (const [row, code] of [
+      [{ team_id: 1, email: 'a', role: 'x' }, '23505'],
+      [{ team_id: 1, email: 'b' }, '23505'],
+      [{ team_id: 2, email: 'c' }, '23503'],
+    ]) {
+      await assert.rejects(async () => Member.insert(row), (err) => err.code === code);
+    }
+    const indexes = await orm.raw("SELECT index_name FROM information_schema.statistics WHERE table_name = 'member'");
+    for (const name of ['member_team_id_idx', 'member_role_level_idx', 'by_join']) {
+      assert.ok(indexes.rows.some((r) => r[0] === name), name);
+    }
+    const { missing, extra, mismatched, missingIndexes } = await Member.diffSchema();
+    assert.deepStrictEqual({ missing, extra, mismatched, missingIndexes }, { missing: [], extra: [], mismatched: [], missingIndexes: [] });
+    await Member.createTable({ ifNotExists: true });
+    await Team.delete().where({ id: 1 });
+    assert.strictEqual(await Member.select().count(), 0); // ON DELETE CASCADE
+    await Member.dropTable();
+    await Team.dropTable();
+
+    // The table is not left behind when one of its indexes fails.
+    const Broken = orm.model('broken', { id: 'int' }, { indexes: [{ columns: ['nope'] }] });
+    await assert.rejects(Broken.createTable());
+    assert.strictEqual((await Broken.diffSchema()).exists, false);
+
+    for (const [spec, message] of [
+      [{ type: 'int', identity: 'sometimes' }, /unknown identity/],
+      [{ type: 'timestamp', default: new Date() }, /write it with sql/],
+      [{ type: 'int', references: { table: 'team', onDelete: 'explode; DROP TABLE x' } }, /unknown foreign key action/],
+    ]) {
+      assert.throws(() => orm.model('bad', { c: spec }).createTableSql(), message);
+    }
+  });
+
+  await run('syncSchema adds columns with their constraints, and indexes', async () => {
+    await orm.raw('CREATE TABLE grown (id INT)');
+    await orm.raw('INSERT INTO grown VALUES (1)');
+    const Grown = orm.model('grown', {
+      id: { type: 'int', index: true },
+      state: { type: 'text', notNull: true, default: 'new' },
+      code: { type: 'varchar(10)', unique: true },
+      owner: { type: 'int', notNull: true },
+      seq: { type: 'int', identity: true, index: true },
+    });
+    const { relaxedNotNull, unsupported, applied } = await Grown.syncSchema();
+    assert.deepStrictEqual([relaxedNotNull, unsupported, applied.length], [['owner'], ['seq'], 4]);
+    assert.deepStrictEqual(await Grown.select().all(), [{ id: 1, state: 'new', code: null, owner: null }]);
+    assert.deepStrictEqual((await Grown.syncSchema()).applied, []);
+    await Grown.dropTable();
+
+    const spelled = { a: 'varchar(20)', b: 'numeric(10, 2)', c: 'timestamptz', d: 'jsonb', e: 'int[]', f: 'bytea', g: 'smallint', h: 'char(3)', i: 'real', j: 'decimal', k: 'integer' };
+    const Spelled = orm.model('spelled', spelled);
+    await Spelled.createTable();
+    assert.deepStrictEqual((await Spelled.diffSchema()).mismatched, []);
+    const Other = orm.model('spelled', { a: 'text', e: 'int' });
+    assert.deepStrictEqual((await Other.diffSchema()).mismatched.map((m) => m.name), ['a', 'e']);
+    await Spelled.dropTable();
+  });
+
+  await run('a model in a schema, and qualified columns', async () => {
+    const admin = await Orm.connect({ port: server.port, user: 'nusadb-root', database: 'nusadb' });
+    try {
+      await admin.raw('CREATE SCHEMA shop');
+      // The same table name in both schemas.
+      await admin.raw('CREATE TABLE item2 (other TEXT)');
+      const Customer = admin.model('customer', { id: { type: 'int', primaryKey: true }, name: 'text' }, { schema: 'shop' });
+      const Item = admin.model(
+        'item2',
+        { id: { type: 'int', primaryKey: true }, customer_id: { type: 'int', references: Customer, index: true }, name: 'text' },
+        { schema: 'shop' }
+      );
+      assert.strictEqual((await Item.diffSchema()).exists, false);
+      await Customer.createTable();
+      assert.strictEqual((await Item.syncSchema()).applied.length, 2);
+      assert.deepStrictEqual((await Item.syncSchema()).applied, []);
+      assert.deepStrictEqual((await admin.model('item2', { other: 'text' }).diffSchema()).extra, []);
+
+      await Customer.insertMany([{ id: 1, name: 'ann' }, { id: 2, name: 'ben' }]);
+      await Item.insertMany([{ id: 10, customer_id: 1, name: 'pen' }, { id: 11, customer_id: 2, name: 'cup' }]);
+      assert.strictEqual((await Item.upsert({ id: 11, name: 'mug' })).customer_id, 2);
+      const joined = () => Item.select().join(Customer, '"item2"."customer_id" = "customer"."id"');
+      const rows = await joined()
+        .columns('item2.name', { customer: 'customer.name' })
+        .where({ 'customer.id': { in: [1, 2] }, $or: [{ 'item2.id': 11 }, { 'item2.id': 10 }] })
+        .orderBy('customer.name', 'desc')
+        .all();
+      assert.deepStrictEqual(rows, [{ name: 'mug', customer: 'ben' }, { name: 'pen', customer: 'ann' }]);
+      assert.strictEqual(await joined().max('item2.id'), 11);
+      assert.strictEqual(await joined().distinct().columns('customer.id').sum('customer.id'), 3);
+      assert.strictEqual(await joined().groupBy('customer.id', 'item2.id').count(), 2);
+      // Both would be `id`, and only one could be in the row.
+      await assert.rejects(joined().columns('item2.id', 'customer.id').all(), /two selected columns are named 'id'/);
+
+      Customer.hasMany('items', Item, { foreignKey: 'customer_id' });
+      const [ann] = await Customer.select().include('items').orderBy('id').all();
+      assert.deepStrictEqual(ann.items.map((i) => i.id), [10]);
+      assert.strictEqual((await Item.update({ name: 'ink' }).where({ 'item2.id': 10 })).length, 1);
+      assert.strictEqual((await Item.delete().where({ 'item2.id': 10 })).length, 1);
+      assert.strictEqual(await Item.select().count(), 1);
+      await Item.dropTable();
+      await Customer.dropTable();
+      await admin.raw('DROP TABLE item2');
+
+      // A dot that belongs to the column's own name still works.
+      await admin.raw('CREATE TABLE dotted (id INT, "dotted.x" INT, "a.b" INT)');
+      const Dotted = admin.model('dotted', { id: 'int', 'dotted.x': 'int', 'a.b': 'int' });
+      await Dotted.insert({ id: 1, 'dotted.x': 2, 'a.b': 3 });
+      assert.strictEqual(await Dotted.select().where({ 'dotted.x': 2, 'a.b': 3 }).count(), 1);
+      await Dotted.dropTable();
+    } finally {
+      await admin.close();
+    }
+  });
+
+  await run('transaction isolation and readOnly', async () => {
+    const level = async (options) =>
+      orm.transaction(async (tx) => (await tx.raw('SHOW transaction_isolation')).rows[0][0], options);
+    for (const isolation of ['read committed', 'repeatable read', 'serializable']) {
+      assert.strictEqual(await level({ isolation }), isolation);
+    }
+    assert.strictEqual(await level({ isolation: 'SERIALIZABLE', readOnly: false }), 'serializable');
+    const insert = () => Account.insert({ id: 500, name: 'x', active: true });
+    await assert.rejects(orm.transaction(insert, { readOnly: true }), (err) => err.code === '25006');
+    await assert.rejects(orm.transaction(insert, { isolation: 'x; DROP TABLE account' }), /unknown isolation level/);
+    await assert.rejects(
+      orm.transaction((tx) => tx.transaction(insert, { isolation: 'serializable' })),
+      /set by the outer transaction/
+    );
+    assert.strictEqual(await Account.select().where({ id: 500 }).count(), 0);
+  });
+
+  await run('an Orm on a pool runs transactions at the same time', async () => {
+    const pooled = Orm.pool({ port: server.port, user: 'u', database: 'nusadb', maxSize: 3 });
+    const Job = pooled.model('job', { id: { type: 'int', primaryKey: true }, name: 'text' });
+    await Job.createTable();
+    const jobIds = async () => (await Job.select().orderBy('id').all()).map((r) => r.id);
+
+    // Each waits for the other to have begun, which they could not on one connection.
+    const begun = [0, 1].map(() => {
+      let resolve;
+      const promise = new Promise((r) => (resolve = r));
+      return { promise, resolve };
+    });
+    const meet = (i, work) =>
+      pooled.transaction(async (tx) => {
+        await tx.model('job').insert({ id: i });
+        begun[i].resolve();
+        await begun[1 - i].promise;
+        await work(tx);
+      });
+    const results = await Promise.allSettled([
+      meet(0, () => Job.insert({ id: 10 })),
+      meet(1, async () => {
+        throw new Error('undo');
+      }),
+    ]);
+    assert.deepStrictEqual(results.map((r) => r.status), ['fulfilled', 'rejected']);
+    assert.deepStrictEqual(await jobIds(), [0, 10]);
+
+    // A model of the pool joins the caller's transaction; a nested one is a savepoint of it.
+    await assert.rejects(
+      pooled.transaction(async (tx) => {
+        await Job.insert({ id: 20 });
+        await pooled.transaction(() => Job.insert({ id: 21 }));
+        assert.deepStrictEqual(await jobIds(), [0, 10, 20, 21]);
+        assert.strictEqual(await tx.model('job').select().count(), 4);
+        throw new Error('undo');
+      }),
+      /undo/
+    );
+    assert.deepStrictEqual(await jobIds(), [0, 10]);
+
+    // A handle keeps to its own transaction, even when used inside another one.
+    await assert.rejects(
+      pooled.transaction(async (outer) => {
+        let release;
+        const open = new Promise((r) => (release = r));
+        let handle;
+        const ready = new Promise((r) => (handle = r));
+        callOutside(() => pooled.transaction(async (tx) => { handle(tx); await open; }));
+        const other = await ready;
+        await other.model('job').insert({ id: 30 });
+        assert.strictEqual(await outer.model('job').select().where({ id: 30 }).count(), 0);
+        release();
+        throw new Error('undo');
+      }),
+      /undo/
+    );
+    await pause(50);
+    assert.deepStrictEqual(await jobIds(), [0, 10, 30]);
+
+    // More work than connections, and no connection lost to failures.
+    const many = await Promise.allSettled(
+      Array.from({ length: 30 }, (_, i) =>
+        pooled.transaction(async () => {
+          await Job.insert({ id: 100 + i });
+          if (i % 2) throw new Error('odd');
+        })
+      )
+    );
+    assert.strictEqual(many.filter((r) => r.status === 'fulfilled').length, 15);
+    assert.strictEqual(await Job.select().count(), 18);
+    assert.ok(pooled.pool.idleCount <= 3);
+
+    const migrator = new Migrator(pooled, [{ version: '1_x', up: (m) => m.raw('CREATE TABLE mig (id INT)'), down: (m) => m.raw('DROP TABLE mig') }]);
+    assert.deepStrictEqual(await migrator.migrate(), ['1_x']);
+    assert.deepStrictEqual(await migrator.rollback(), ['1_x']);
+
+    assert.throws(() => pooled.conn, /no connection of its own/);
+    await pooled.transaction(async (tx) => assert.strictEqual(tx.conn.isOpen, orm.conn.isOpen));
+    await Job.dropTable();
+    await pooled.close();
+    await assert.rejects(Job.select().all(), /pool is closed/);
   });
 
   await orm.close();

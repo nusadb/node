@@ -58,12 +58,21 @@ const combined = await Account.select()
   .orderBy('id')
   .all();
 
-// Ad-hoc joins (raw ON fragment). Project columns to avoid name collisions across tables; for
-// declared model relationships prefer `.include()` (N+1-free).
+// Ad-hoc joins (raw ON fragment), with a table name or a model. `'table.column'` names a column of
+// either table, and an object renames one. For declared relationships prefer `.include()` (N+1-free).
 const owners = await Account.select()
-  .columns('balance')
+  .columns('account.name', { pet: 'pet.name' })
   .join('pet', '"pet"."owner_id" = "account"."id"')
+  .where({ 'pet.id': { gt: 5 } })
   .all();
+
+// Many rows at once, all of them or none; a column left out of a row gets its default.
+await Account.insertMany([{ id: 4, name: 'dan', active: true }, { id: 5, name: 'eve', active: false }]);
+
+// Insert, or update the row that has the same primary key.
+await Account.upsert({ id: 1, name: 'alice', balance: 120, active: true });
+// By another unique key, overwriting only these columns; `update: []` leaves a stored row as it is.
+await Account.upsertMany(rows, { on: ['shop', 'sku'], update: ['qty'] });
 
 // Update / delete — `where()` then await.
 await Account.update({ balance: 250 }).where({ id: 1 });
@@ -87,17 +96,36 @@ operations, but not its `limit`/`offset`, so one builder gives both a page and i
 number when a number holds it exactly; otherwise it is a BigInt for a whole sum and the decimal text
 (such as `'12345678901234567890.12'`) for any other. `avg()` is the nearest number.
 
-### Transactions on one connection
+### Connection pool
 
-An `Orm` has one connection, and a connection one transaction at a time:
+`Orm.connect()` opens one connection. An application that serves several requests at once takes a pool,
+whose statements and transactions each get a connection of their own, up to `maxSize` (10 by default):
 
+```js
+const orm = Orm.pool({ host: '127.0.0.1', port: 5678, user: 'app', database: 'nusadb', maxSize: 20 });
+```
+
+The models and all else work the same. `orm.conn` exists only inside a transaction, as `tx.conn`.
+Session state such as `SET` does not carry over from one statement to the next, outside a transaction.
+
+### Transactions
+
+```js
+await orm.transaction(work, { isolation: 'serializable', readOnly: true });
+```
+
+`isolation` is `'read uncommitted'`, `'read committed'`, `'repeatable read'` or `'serializable'`. From
+`'repeatable read'` on, a transaction may fail with the code `40001` when it conflicts with another one;
+run it again then.
+
+- What `work` runs through `orm` or a model belongs to the transaction, as does what it runs through `tx`.
 - A transaction started inside another one is a savepoint of it. It can fail on its own, and is undone
-  together with the outer one.
-- A transaction or statement from elsewhere in the program waits until the open transaction has ended,
-  so it neither joins it nor is lost with it. Do not wait inside a transaction for such a statement.
-- Statements sent through `orm.conn` directly are not part of this; use `orm.raw()`.
-
-For transactions that run at the same time, open an `Orm` for each.
+  together with the outer one, whose options hold for it.
+- Without a pool, a transaction or statement from elsewhere in the program waits until the open
+  transaction has ended, so it neither joins it nor is lost with it. Do not wait inside a transaction
+  for such a statement.
+- Statements sent through `orm.conn` directly are not part of this, and neither is a `BEGIN` of your
+  own; use `orm.transaction()`.
 
 ## Relations
 
@@ -145,9 +173,16 @@ only genuinely 64-bit values become BigInt.
 
 ## Schema (DDL)
 
-A model can create and drop its own table. Columns are `'int'` or
-`{ type, notNull, primaryKey }`; a `primaryKey`/`notNull` column is `NOT NULL`, and primary-key
-columns form a `PRIMARY KEY (...)`.
+A model can create and drop its own table. A column is a type such as `'int'`, or an object:
+
+| Key | Meaning |
+|---|---|
+| `type` | The column type, such as `'text'` or `'numeric(10,2)'` |
+| `notNull`, `primaryKey` | Both make it `NOT NULL`; the primary-key columns form one `PRIMARY KEY (...)` |
+| `identity` | The server numbers the rows: `true` (or `'always'`), or `'by default'` to allow explicit values |
+| `default` | A value, or an expression such as `sql('now()')` |
+| `unique`, `index` | A unique constraint, or an index, on this column |
+| `references` | A foreign key: a model or table name, or `{ table, column, onDelete, onUpdate }` (`column` is `'id'` by default) |
 
 ```js
 const Account = orm.model('account', {
@@ -157,7 +192,29 @@ const Account = orm.model('account', {
 });
 await Account.createTable();              // or { ifNotExists: true }
 await Account.dropTable({ ifExists: true });
+
+const { sql } = require('nusadb-orm');
+const Order = orm.model(
+  'customer_order',
+  {
+    id: { type: 'bigint', primaryKey: true, identity: true },
+    account_id: { type: 'int', notNull: true, references: { table: Account, onDelete: 'cascade' }, index: true },
+    number: { type: 'int', notNull: true },
+    state: { type: 'text', notNull: true, default: 'new' },
+    created: { type: 'timestamp', default: sql('now()') },
+  },
+  {
+    schema: 'shop',                                  // the table is shop.customer_order
+    unique: [['account_id', 'number']],              // constraints over several columns
+    indexes: [{ columns: ['state', 'created'] }],    // also: unique, name
+  }
+);
 ```
+
+`createTable()` creates the indexes too, all or nothing. It does not create the schema; run
+`CREATE SCHEMA` first. The text given to `sql()` is used as it is, so never build it from user input.
+An index is named after the schema, table and columns unless it has a `name`; index names are unique in
+the whole database. A foreign key over several columns needs a migration with `raw()`.
 
 ## Migrations
 
@@ -207,35 +264,36 @@ const Users = orm.model('app_user', {
 });
 
 const diff = await Users.diffSchema();
-// { exists, missing: [{ name: 'email', spec }], extra: [], mismatched: [] }
+// { exists, missing: [{ name: 'email', spec }], extra: [], mismatched: [], missingIndexes: [] }
 
 const plan = await Users.migrationPlan();
-// { statements: ['ALTER TABLE "app_user" ADD COLUMN "email" TEXT'], diff, relaxedNotNull: [] }
+// { statements: ['ALTER TABLE "app_user" ADD COLUMN "email" TEXT'], diff, relaxedNotNull: [], unsupported: [] }
 
 await Users.syncSchema();  // applies the plan (CREATE TABLE if absent, else ADD COLUMN per missing)
 ```
 
 Only **additive** changes are generated: a `CREATE TABLE` when the table is absent, or an
-`ADD COLUMN` per missing column. Dropped columns (`diff.extra`) and type changes (`diff.mismatched`)
+`ADD COLUMN` per missing column, and a `CREATE INDEX` per missing index. Dropped columns (`diff.extra`) and type changes (`diff.mismatched`)
 are **reported, never applied** — they can lose data, so they are left for a human to handle. A
-missing `NOT NULL` column is added nullable on an existing table (a `NOT NULL` add would fail on a
-populated table) and named in `relaxedNotNull` for a deliberate backfill.
+missing `NOT NULL` column without a default is added nullable on an existing table (a `NOT NULL` add
+would fail on a populated table) and named in `relaxedNotNull` for a deliberate backfill. A missing
+identity column cannot be added to an existing table and is named in `unsupported`. Constraints and
+defaults of columns that exist are not compared.
 
 ## Scope
 
 `model()`, `select()` (`where` with comparison/`in`/`notIn`/`like`/`ilike`/`between`/`isNull` operators
 and `$or`/`$and` groups, `columns`/`selectRaw`, `distinct`, `join`/`leftJoin`/`rightJoin`/`fullJoin`/
 `crossJoin`, `groupBy`/`having`, `orderBy`, `limit`/`offset`, set ops `union`/`unionAll`/`intersect`/
-`except`, `all`, `first`, `count`, `sum`/`avg`/`min`/`max`), `insert()`, `update()` and
+`except`, `all`, `first`, `count`, `sum`/`avg`/`min`/`max`), `insert()`, `insertMany()`, `upsert()`,
+`upsertMany()`, `update()` and
 `delete()` with `where()` or `all()`, `createTable()` /
 `dropTable()`, `transaction()`, `raw()`, relations (`belongsTo`/`hasMany`/`hasOne` with eager
 `.include()` / lazy `loadRelated()`), `Migrator` (versioned `migrate`/`rollback`/`status`), schema
-auto-diff (`diffSchema`/`migrationPlan`/`syncSchema`), and generic TypeScript declarations. NusaDB
-generates ids with `GENERATED ... AS IDENTITY`; `createTable()` does not declare such a column, so
-create that table with `raw()`, or use application-assigned ids.
+auto-diff (`diffSchema`/`migrationPlan`/`syncSchema`), a connection pool (`Orm.pool()`), and generic
+TypeScript declarations.
 
-The native ORM roadmap (`info/Research_Result/nusadb_norm_v3_roadmap.md`) is complete; only
-non-additive schema changes (column drops / type changes) are deliberately left to hand-written
+Non-additive schema changes (column drops / type changes) are deliberately left to hand-written
 migrations.
 
 ## TypeScript
@@ -270,7 +328,8 @@ node drivers/node/orm/test.js
 
 `test.js` boots a real `nusadb-server` and exercises insert, typed select/first, an ordered select
 with limit, update, delete, a committed + rolled-back transaction, where-operators/count/DDL,
-relations (eager `include` + lazy `loadRelated` for `belongsTo`/`hasMany`/`hasOne`), migrations
+relations (eager `include` + lazy `loadRelated` for `belongsTo`/`hasMany`/`hasOne`), bulk inserts and upserts,
+schemas, isolation levels, a connection pool, migrations
 (`migrate`/`rollback`/idempotent/`status`), and schema auto-diff (`diffSchema`/`syncSchema`).
 
 ## License
