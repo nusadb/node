@@ -7,7 +7,34 @@
 // the protocol 1.1 per-column type metadata (`columnTypes`) the driver returns. No third-party
 // database dialect or identity is involved.
 
+const { AsyncLocalStorage } = require('async_hooks');
 const { connect } = require('nusadb');
+
+// A connection holds one transaction at a time, so everything an `Orm` sends goes through a scope:
+// the connection itself (depth 0), or an open transaction or savepoint on it. `last` settles when
+// the transactions started in the scope so far are over; what comes later in the scope waits for it.
+const connectionScopes = new WeakMap();
+
+/** The innermost transaction scope the running code was called from. */
+const callerScope = new AsyncLocalStorage();
+
+function connectionScope(conn) {
+  let scope = connectionScopes.get(conn);
+  if (!scope) {
+    scope = { conn, depth: 0, finished: false, last: null, outer: null };
+    connectionScopes.set(conn, scope);
+  }
+  return scope;
+}
+
+/** `scope`, or the nearest one around it whose transaction is still open. */
+function openScope(scope) {
+  let open = scope;
+  while (open && open.finished) {
+    open = open.outer;
+  }
+  return open || null;
+}
 
 /** Quote an SQL identifier (double-quote, doubling any embedded quote). */
 function quoteIdent(name) {
@@ -53,6 +80,41 @@ function decodeCell(value, typeName) {
       // TEXT / NUMERIC / DATE / TIME / TIMESTAMP / JSON / UUID / … stay as their text rendering.
       return value;
   }
+}
+
+/** A decimal text as its sign, significant digits and exponent, so equal values compare equal. */
+function decimalParts(text) {
+  const match = /^([+-]?)(\d*)\.?(\d*)(?:e([+-]?\d+))?$/i.exec(text);
+  if (!match) {
+    return null;
+  }
+  const [, sign, whole, fraction, exponent] = match;
+  const digits = `${whole}${fraction}`.replace(/^0+/, '');
+  const significant = digits.replace(/0+$/, '');
+  if (!significant) {
+    return '0';
+  }
+  const scale = Number(exponent || 0) - fraction.length + (digits.length - significant.length);
+  return `${sign === '-' ? '-' : ''}${significant}e${scale}`;
+}
+
+/**
+ * A sum as a JS number when the number holds it exactly; otherwise as a BigInt when it is whole and
+ * as its decimal text when it is not, so that no digit is lost.
+ */
+function decodeSum(cell) {
+  if (typeof cell !== 'string') {
+    return cell;
+  }
+  const n = Number(cell);
+  const exact = decimalParts(cell);
+  if (exact === null) {
+    return n; // NaN, Infinity
+  }
+  if (exact === decimalParts(String(n)) && (!Number.isInteger(n) || Number.isSafeInteger(n))) {
+    return n;
+  }
+  return /^[+-]?\d+(\.0*)?$/.test(cell) ? BigInt(cell.split('.')[0]) : cell;
 }
 
 /** Turn a driver result into an array of typed plain objects keyed by column name. */
@@ -144,14 +206,23 @@ function buildCondition(column, spec, params) {
  * `params`. Besides column entries, two logical group keys are supported: `$or` / `$and`, each an
  * array of sub-maps combined with `OR` / `AND` and wrapped in parentheses — e.g.
  * `{ active: true, $or: [{ role: 'admin' }, { age: { gte: 18 } }] }`.
+ *
+ * An empty `$or` matches nothing, like an empty `in`: dropping it would widen the statement to every
+ * row. For the same reason an `$or` alternative without a condition is an error.
  */
 function buildClause(where, params) {
   const parts = [];
   for (const [key, val] of Object.entries(where || {})) {
-    if (key === '$or' || key === '$and') {
+    if (key === '$or' && val) {
+      const sub = val.map((w) => buildClause(w, params));
+      if (sub.some((clause) => !clause)) {
+        throw new Error('nusadb-orm: an $or alternative has no condition, so it would match every row');
+      }
+      parts.push(sub.length ? `(${sub.join(' OR ')})` : 'FALSE');
+    } else if (key === '$or' || key === '$and') {
       const sub = (val || []).map((w) => buildClause(w, params)).filter(Boolean);
       if (sub.length) {
-        parts.push(`(${sub.join(key === '$or' ? ' OR ' : ' AND ')})`);
+        parts.push(`(${sub.join(' AND ')})`);
       }
     } else {
       parts.push(buildCondition(key, val, params));
@@ -169,6 +240,11 @@ function buildClause(where, params) {
 function buildWhere(where, params) {
   const clause = buildClause(where, params);
   return clause ? ` WHERE ${clause}` : '';
+}
+
+/** The condition map of a builder after one more `.where()`: every call has to hold. */
+function addWhere(current, added) {
+  return current ? { $and: [current, added] } : added;
 }
 
 // Model column type → NusaDB DDL type (for createTable). Unknown types pass through upper-cased.
@@ -315,8 +391,9 @@ class SelectBuilder {
     this._include = [];
   }
 
+  /** Keep the rows matching this condition map; a further call narrows the result (`AND`). */
   where(eq) {
-    this._where = eq;
+    this._where = addWhere(this._where, eq);
     return this;
   }
 
@@ -425,7 +502,7 @@ class SelectBuilder {
 
   /**
    * Combine with another `select()` query via `UNION` (duplicates removed). `orderBy`/`limit`/
-   * `offset` on this builder apply to the whole combined result.
+   * `offset` on this builder apply to the whole combined result; on `other` they apply to `other`.
    */
   union(other) {
     this._setOps.push(['UNION', other]);
@@ -438,7 +515,11 @@ class SelectBuilder {
     return this;
   }
 
-  /** Rows present in both queries (`INTERSECT`). */
+  /**
+   * Rows present in both queries (`INTERSECT`). As in SQL it binds tighter than the other set
+   * operations: `a.union(b).intersect(c)` is `a` with the rows `b` and `c` share. For the rows the
+   * union shares with `c`, write `c.intersect(a.union(b))`.
+   */
   intersect(other) {
     this._setOps.push(['INTERSECT', other]);
     return this;
@@ -492,12 +573,20 @@ class SelectBuilder {
     return sql;
   }
 
-  async all() {
-    const params = [];
+  /** {@link _buildCore} combined with the set-operation operands, each with clauses of its own. */
+  _buildCombined(params) {
     let sql = this._buildCore(params);
     for (const [op, other] of this._setOps) {
-      sql += ` ${op} ${other._buildCore(params)}`;
+      const ownClauses =
+        other._setOps.length || other._order.length || other._limit != null || other._offset != null;
+      sql += ` ${op} ${ownClauses ? `(${other._buildQuery(params)})` : other._buildCore(params)}`;
     }
+    return sql;
+  }
+
+  /** The whole query: {@link _buildCombined} with `ORDER BY` / `LIMIT` / `OFFSET`. */
+  _buildQuery(params) {
+    let sql = this._buildCombined(params);
     if (this._order.length) {
       const order = this._order.map(([c, d]) => `${quoteIdent(c)} ${d}`).join(', ');
       sql += ` ORDER BY ${order}`;
@@ -509,7 +598,13 @@ class SelectBuilder {
     if (this._offset != null) {
       sql += ` OFFSET ${Number(this._offset)}`;
     }
-    const res = await this.model.orm.conn.query(sql, params);
+    return sql;
+  }
+
+  async all() {
+    const params = [];
+    const sql = this._buildQuery(params);
+    const res = await this.model.orm.raw(sql, params);
     const objs = rowsToObjects(res, this.model);
     for (const name of this._include) {
       const rel = this.model.relations[name];
@@ -527,30 +622,47 @@ class SelectBuilder {
     return rows.length ? rows[0] : null;
   }
 
-  /** Run an aggregate `SELECT <expr> FROM ...` honouring `where`/joins; returns the first cell. */
+  /**
+   * Run an aggregate `SELECT <expr> FROM ...` over the rows of this query and return the first cell.
+   * `orderBy`/`limit`/`offset` do not count: a page and its total come from the same builder.
+   */
   async _aggregate(expr) {
     const params = [];
-    const sql = `SELECT ${expr}${this._fromAndWhere(params)}`;
-    const res = await this.model.orm.conn.query(sql, params);
+    let from;
+    if (this._distinct || this._groupBy.length || this._having.length || this._setOps.length) {
+      // These decide which rows there are, so aggregate over the query instead of the table.
+      const query = Object.create(this);
+      if (!this._columns && this._groupBy.length) {
+        query._columns = this._groupBy;
+      }
+      from = ` FROM (${query._buildCombined(params)}) AS selected`;
+    } else {
+      from = this._fromAndWhere(params);
+    }
+    const sql = `SELECT ${expr}${from}`;
+    const res = await this.model.orm.raw(sql, params);
     if (!res.rows.length) {
       return { cell: null, type: null };
     }
     return { cell: res.rows[0][0], type: res.columnTypes && res.columnTypes[0] };
   }
 
-  /** Count matching rows (honours `where`/joins). Returns a JS number. */
+  /** Count the rows of this query, without its `limit`/`offset`. Returns a JS number. */
   async count() {
     const { cell } = await this._aggregate('count(*)');
     return cell == null ? 0 : Number(cell);
   }
 
-  /** Sum of `column` (honours `where`/joins) as a number, or `null` when there are no rows. */
+  /**
+   * Sum of `column`, or `null` when there are no rows. It is a number when a number holds it
+   * exactly; a larger whole sum is a BigInt and a longer decimal one its text.
+   */
   async sum(column) {
     const { cell } = await this._aggregate(`sum(${quoteIdent(column)})`);
-    return cell == null ? null : Number(cell);
+    return cell == null ? null : decodeSum(cell);
   }
 
-  /** Arithmetic mean of `column` as a number, or `null` when there are no rows. */
+  /** Arithmetic mean of `column` as the nearest number, or `null` when there are no rows. */
   async avg(column) {
     const { cell } = await this._aggregate(`avg(${quoteIdent(column)})`);
     return cell == null ? null : Number(cell);
@@ -576,6 +688,42 @@ class Writable {
   }
 }
 
+/**
+ * Base for `update()` / `delete()`. Without a condition they would change the whole table, which is
+ * more often a forgotten `.where()` than meant, so that has to be asked for with `.all()`.
+ */
+class FilteredWrite extends Writable {
+  constructor(model) {
+    super();
+    this.model = model;
+    this._where = null;
+    this._all = false;
+  }
+
+  /** Change the rows matching this condition map; a further call narrows them (`AND`). */
+  where(eq) {
+    this._where = addWhere(this._where, eq);
+    return this;
+  }
+
+  /** Allow the statement to run without a condition, on every row of the table. */
+  all() {
+    this._all = true;
+    return this;
+  }
+
+  /** The `WHERE` clause, or an error when there is no condition and no `.all()`. */
+  _buildFilter(params) {
+    const clause = buildWhere(this._where, params);
+    if (!clause && !this._all) {
+      throw new Error(
+        `nusadb-orm: this would change every row of '${this.model.table}'; add a where() condition, or all() if that is meant`
+      );
+    }
+    return clause;
+  }
+}
+
 class InsertBuilder extends Writable {
   constructor(model, data) {
     super();
@@ -590,23 +738,16 @@ class InsertBuilder extends Writable {
     const sql =
       `INSERT INTO ${quoteIdent(this.model.table)} (${cols.map(quoteIdent).join(', ')}) ` +
       `VALUES (${placeholders.join(', ')}) RETURNING *`;
-    const res = await this.model.orm.conn.query(sql, params);
+    const res = await this.model.orm.raw(sql, params);
     const objs = rowsToObjects(res, this.model);
     return objs.length ? objs[0] : null;
   }
 }
 
-class UpdateBuilder extends Writable {
+class UpdateBuilder extends FilteredWrite {
   constructor(model, data) {
-    super();
-    this.model = model;
+    super(model);
     this.data = data;
-    this._where = null;
-  }
-
-  where(eq) {
-    this._where = eq;
-    return this;
   }
 
   async _run() {
@@ -616,31 +757,20 @@ class UpdateBuilder extends Writable {
       return `${quoteIdent(c)} = $${params.length}`;
     });
     let sql = `UPDATE ${quoteIdent(this.model.table)} SET ${sets.join(', ')}`;
-    sql += buildWhere(this._where, params);
+    sql += this._buildFilter(params);
     sql += ' RETURNING *';
-    const res = await this.model.orm.conn.query(sql, params);
+    const res = await this.model.orm.raw(sql, params);
     return rowsToObjects(res, this.model);
   }
 }
 
-class DeleteBuilder extends Writable {
-  constructor(model) {
-    super();
-    this.model = model;
-    this._where = null;
-  }
-
-  where(eq) {
-    this._where = eq;
-    return this;
-  }
-
+class DeleteBuilder extends FilteredWrite {
   async _run() {
     const params = [];
     let sql = `DELETE FROM ${quoteIdent(this.model.table)}`;
-    sql += buildWhere(this._where, params);
+    sql += this._buildFilter(params);
     sql += ' RETURNING *';
-    const res = await this.model.orm.conn.query(sql, params);
+    const res = await this.model.orm.raw(sql, params);
     return rowsToObjects(res, this.model);
   }
 }
@@ -750,7 +880,7 @@ class Model {
    * primary-key columns form a `PRIMARY KEY (...)`. Pass `{ ifNotExists: true }` to skip if present.
    */
   async createTable(options = {}) {
-    await this.orm.conn.query(this.createTableSql(options));
+    await this.orm.raw(this.createTableSql(options));
   }
 
   /**
@@ -762,7 +892,7 @@ class Model {
    * reported for a human to decide, since they can lose data.
    */
   async diffSchema() {
-    const res = await this.orm.conn.query(
+    const res = await this.orm.raw(
       'SELECT column_name, data_type, is_nullable FROM information_schema.columns ' +
         `WHERE table_name = ${quoteString(this.table)} ORDER BY ordinal_position`
     );
@@ -825,7 +955,7 @@ class Model {
   async syncSchema() {
     const { statements, diff, relaxedNotNull } = await this.migrationPlan();
     for (const stmt of statements) {
-      await this.orm.conn.query(stmt);
+      await this.orm.raw(stmt);
     }
     return { applied: statements, diff, relaxedNotNull };
   }
@@ -833,7 +963,7 @@ class Model {
   /** Drop the table. Pass `{ ifExists: true }` to make it a no-op when absent. */
   async dropTable(options = {}) {
     const ifExists = options.ifExists ? 'IF EXISTS ' : '';
-    await this.orm.conn.query(`DROP TABLE ${ifExists}${quoteIdent(this.table)}`);
+    await this.orm.raw(`DROP TABLE ${ifExists}${quoteIdent(this.table)}`);
   }
 
   insert(data) {
@@ -865,27 +995,103 @@ class Orm {
     return new Model(this, table, columns);
   }
 
-  /** Run a raw SQL statement (escape hatch); returns the driver result. */
+  /**
+   * Run a raw SQL statement (escape hatch); returns the driver result. While a transaction is open,
+   * a statement from outside it waits for its end, so that it does not become part of it.
+   */
   raw(sql, params) {
-    return this.conn.query(sql, params);
+    const { last } = this._scope();
+    const send = () => this.conn.query(sql, params);
+    return last ? last.then(send) : send();
   }
 
   /**
    * Run `work` inside a transaction: `BEGIN`, then `COMMIT` on success or `ROLLBACK` if `work`
-   * throws (the error is re-raised). `work` receives this same `Orm` (one connection).
+   * throws (the error is re-raised). `work` receives an `Orm` bound to the transaction; what it
+   * runs through this `Orm` and its models belongs to the transaction as well.
+   *
+   * A transaction started inside `work` is a savepoint of it: it can fail on its own, and is undone
+   * with the outer one. A transaction started elsewhere meanwhile waits for this one to end, since
+   * both share one connection.
    */
-  async transaction(work) {
-    await this.conn.query('BEGIN');
+  transaction(work) {
+    const scope = this._scope();
+    const run = () => this._runTransaction(scope, work);
+    const result = scope.last ? scope.last.then(run) : run();
+    const settled = result.then(
+      () => {},
+      () => {}
+    );
+    scope.last = settled;
+    settled.then(() => {
+      if (scope.last === settled) {
+        scope.last = null;
+      }
+    });
+    return result;
+  }
+
+  /** The scope a statement belongs to: the innermost open transaction of this `Orm` or its caller. */
+  _scope() {
+    let found = connectionScope(this.conn);
+    const consider = (scope) => {
+      if (scope && scope.conn === this.conn && scope.depth > found.depth) {
+        found = scope;
+      }
+    };
+    consider(openScope(this._transaction));
+    for (let s = openScope(callerScope.getStore()); s; s = openScope(s.outer)) {
+      consider(s);
+    }
+    return found;
+  }
+
+  async _runTransaction(parent, work) {
+    const nested = parent.depth > 0;
+    const savepoint = `orm_savepoint_${parent.depth}`;
+    const scope = {
+      conn: this.conn,
+      depth: parent.depth + 1,
+      finished: false,
+      last: null,
+      outer: openScope(callerScope.getStore()),
+    };
+    const tx = Object.create(this, { _transaction: { value: scope } });
+    await this.conn.query(nested ? `SAVEPOINT ${savepoint}` : 'BEGIN');
     try {
-      const result = await work(this);
-      const { command } = await this.conn.query('COMMIT');
-      // A statement failed and `work` went on: the server rolled the transaction back instead.
-      if (command === 'ROLLBACK') {
+      let result;
+      try {
+        // Awaited inside the scope: a write builder that `work` returns only runs once awaited.
+        result = await callerScope.run(scope, async () => await work(tx));
+      } finally {
+        // `work` may have given up on a nested transaction that still runs: let it end in here.
+        while (scope.last) {
+          await scope.last;
+        }
+        scope.finished = true;
+      }
+      // When a statement failed and `work` went on, the server refuses the RELEASE, and answers the
+      // COMMIT with a rollback.
+      const failed = nested
+        ? await this.conn.query(`RELEASE SAVEPOINT ${savepoint}`).then(
+            () => false,
+            (err) => {
+              if (err.code === '25P02') return true;
+              throw err;
+            }
+          )
+        : (await this.conn.query('COMMIT')).command === 'ROLLBACK';
+      if (failed) {
         throw new Error('nusadb-orm: a statement of the transaction failed, so it was rolled back');
       }
       return result;
     } catch (err) {
-      await this.conn.query('ROLLBACK').catch(() => {});
+      const undo = nested
+        ? [`ROLLBACK TO SAVEPOINT ${savepoint}`, `RELEASE SAVEPOINT ${savepoint}`]
+        : ['ROLLBACK'];
+      for (const sql of undo) {
+        await this.conn.query(sql).catch(() => {});
+      }
       throw err;
     }
   }
@@ -936,7 +1142,7 @@ class Migrator {
 
   /** Create the bookkeeping table if absent (idempotent). */
   async _ensureTable() {
-    await this.orm.conn.query(
+    await this.orm.raw(
       `CREATE TABLE IF NOT EXISTS ${quoteIdent(this.table)} ` +
         `(version TEXT NOT NULL, applied_at TEXT NOT NULL, PRIMARY KEY (version))`
     );
@@ -945,7 +1151,7 @@ class Migrator {
   /** The set of already-applied versions (ensures the bookkeeping table first). */
   async _appliedVersions() {
     await this._ensureTable();
-    const res = await this.orm.conn.query(`SELECT version FROM ${quoteIdent(this.table)}`);
+    const res = await this.orm.raw(`SELECT version FROM ${quoteIdent(this.table)}`);
     return new Set(res.rows.map((r) => String(r[0])));
   }
 
@@ -959,7 +1165,7 @@ class Migrator {
       }
       await this.orm.transaction(async (tx) => {
         await m.up(tx);
-        await tx.conn.query(
+        await tx.raw(
           `INSERT INTO ${quoteIdent(this.table)} (version, applied_at) ` +
             `VALUES (${quoteString(m.version)}, ${quoteString(new Date().toISOString())})`
         );
@@ -984,7 +1190,7 @@ class Migrator {
       }
       await this.orm.transaction(async (tx) => {
         await m.down(tx);
-        await tx.conn.query(
+        await tx.raw(
           `DELETE FROM ${quoteIdent(this.table)} WHERE version = ${quoteString(m.version)}`
         );
       });

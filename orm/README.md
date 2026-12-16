@@ -33,10 +33,13 @@ const either = await Account.select()
   .all();
 const total = await Account.select().where({ active: true }).count();
 
+// Several where() calls all have to hold (AND); an empty `$or` or `in` matches nothing.
+const mine = await Account.select().where({ active: true }).where({ balance: { gt: 100 } }).all();
+
 // Pagination (constant LIMIT/OFFSET, inlined for the server), DISTINCT, and aggregates.
 const page = await Account.select().orderBy('id').limit(10).offset(20).all();
 const cities = await Account.select().distinct().columns('name').all();
-const totalBalance = await Account.select().sum('balance'); // also: avg / min / max
+const totalBalance = await Account.select().sum('balance'); // also: avg / min / max (see below)
 const richest = await Account.select().max('balance');
 
 // GROUP BY + HAVING with a raw aggregate projection.
@@ -47,6 +50,7 @@ const perFlag = await Account.select()
   .all();
 
 // Set operations (UNION / UNION ALL / INTERSECT / EXCEPT); orderBy/limit apply to the whole.
+// INTERSECT binds tighter, as in SQL: for the rows a union shares with `c`, write c.intersect(a.union(b)).
 const combined = await Account.select()
   .columns('id')
   .where({ id: 1 })
@@ -65,6 +69,9 @@ const owners = await Account.select()
 await Account.update({ balance: 250 }).where({ id: 1 });
 await Account.delete().where({ id: 2 });
 
+// Without a condition both are refused; every row has to be asked for.
+await Account.update({ active: true }).all();
+
 // Transaction — COMMIT on success, ROLLBACK if the callback throws.
 await orm.transaction(async (tx) => {
   await tx.model('account').insert({ id: 10, name: 'dave', balance: 5, active: true });
@@ -74,6 +81,23 @@ await orm.close();
 ```
 
 `orm.raw(sql, params)` is an escape hatch returning the underlying driver result.
+
+`count()` and the aggregates cover the rows of the query, including its `distinct`, `groupBy` and set
+operations, but not its `limit`/`offset`, so one builder gives both a page and its total. `sum()` is a
+number when a number holds it exactly; otherwise it is a BigInt for a whole sum and the decimal text
+(such as `'12345678901234567890.12'`) for any other. `avg()` is the nearest number.
+
+### Transactions on one connection
+
+An `Orm` has one connection, and a connection one transaction at a time:
+
+- A transaction started inside another one is a savepoint of it. It can fail on its own, and is undone
+  together with the outer one.
+- A transaction or statement from elsewhere in the program waits until the open transaction has ended,
+  so it neither joins it nor is lost with it. Do not wait inside a transaction for such a statement.
+- Statements sent through `orm.conn` directly are not part of this; use `orm.raw()`.
+
+For transactions that run at the same time, open an `Orm` for each.
 
 ## Relations
 
@@ -111,8 +135,8 @@ loaded with separate batched queries rather than a `JOIN`, which avoids duplicat
 ## Typed results
 
 Each returned row is a plain object whose values are decoded from the server's column types:
-`FLOAT` → JS number, `BOOL` → boolean, everything else (`TEXT`, `NUMERIC`, `DATE`, `TIME`,
-`TIMESTAMP`, `JSON`, `UUID`, …) → its text rendering. The model's `{ name: type }` map is a fallback
+`FLOAT` → JS number, `BOOL` → boolean, `DATE` and `TIMESTAMP` → `Date`, `JSON` → the parsed value;
+`TEXT`, `NUMERIC`, `UUID` and others → their text. The model's `{ name: type }` map is a fallback
 used only when the server does not report a column's type.
 
 A `BIGINT` (model type `'bigint'`) holds 64 bits, an `INT` 32: a value within JS's safe-integer range (±2⁵³) decodes to a **number**, and a larger
@@ -202,8 +226,8 @@ populated table) and named in `relaxedNotNull` for a deliberate backfill.
 `model()`, `select()` (`where` with comparison/`in`/`notIn`/`like`/`ilike`/`between`/`isNull` operators
 and `$or`/`$and` groups, `columns`/`selectRaw`, `distinct`, `join`/`leftJoin`/`rightJoin`/`fullJoin`/
 `crossJoin`, `groupBy`/`having`, `orderBy`, `limit`/`offset`, set ops `union`/`unionAll`/`intersect`/
-`except`, `all`, `first`, `count`, `sum`/`avg`/`min`/`max`), `insert()`, `update().where()`,
-`delete().where()`, `createTable()` /
+`except`, `all`, `first`, `count`, `sum`/`avg`/`min`/`max`), `insert()`, `update()` and
+`delete()` with `where()` or `all()`, `createTable()` /
 `dropTable()`, `transaction()`, `raw()`, relations (`belongsTo`/`hasMany`/`hasOne` with eager
 `.include()` / lazy `loadRelated()`), `Migrator` (versioned `migrate`/`rollback`/`status`), schema
 auto-diff (`diffSchema`/`migrationPlan`/`syncSchema`), and generic TypeScript declarations. NusaDB

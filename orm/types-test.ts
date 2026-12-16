@@ -38,7 +38,7 @@ async function main(): Promise<void> {
     .join('app_order', '"app_user"."id" = "app_order"."user_id"')
     .leftJoin('app_profile', '"app_user"."id" = "app_profile"."user_id"')
     .all();
-  const sum: number | null = await User.select().sum('id');
+  const sum: number | bigint | string | null = await User.select().sum('id');
   const avg: number | null = await User.select().where({ active: true }).avg('id');
   const min: unknown = await User.select().min('name');
   const max: unknown = await User.select().max('id');
@@ -79,6 +79,10 @@ async function main(): Promise<void> {
   void created;
   void updated;
   void deleted;
+  const emptied: User[] = await User.delete().all();
+  const reset: User[] = await User.update({ active: false }).all();
+  void emptied;
+  void reset;
 
   // DDL.
   await User.createTable({ ifNotExists: true });
