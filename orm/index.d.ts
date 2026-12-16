@@ -176,6 +176,8 @@ export interface SchemaDiff {
   extra: string[];
   /** Columns whose live type differs from the model's (never auto-altered). */
   mismatched: Array<{ name: string; modelType: string; liveType: string }>;
+  /** Columns that are `NOT NULL` in the model or in the table, but not in both (never auto-altered). */
+  mismatchedNotNull: Array<{ name: string; modelNotNull: boolean; liveNotNull: boolean }>;
   /** Names of the declared indexes the table lacks. */
   missingIndexes: string[];
 }

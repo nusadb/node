@@ -794,8 +794,9 @@ const callOutside = (fn) => outside.runInAsyncScope(fn);
     for (const name of ['member_team_id_idx', 'member_role_level_idx', 'by_join']) {
       assert.ok(indexes.rows.some((r) => r[0] === name), name);
     }
-    const { missing, extra, mismatched, missingIndexes } = await Member.diffSchema();
-    assert.deepStrictEqual({ missing, extra, mismatched, missingIndexes }, { missing: [], extra: [], mismatched: [], missingIndexes: [] });
+    assert.deepStrictEqual(await Member.diffSchema(), {
+      exists: true, missing: [], extra: [], mismatched: [], mismatchedNotNull: [], missingIndexes: [],
+    });
     await Member.createTable({ ifNotExists: true });
     await Team.delete().where({ id: 1 });
     assert.strictEqual(await Member.select().count(), 0); // ON DELETE CASCADE
@@ -816,6 +817,33 @@ const callOutside = (fn) => outside.runInAsyncScope(fn);
     }
   });
 
+  await run('diffSchema reports NOT NULL differences and syncSchema leaves them alone', async () => {
+    const Strict = orm.model('strictness', {
+      a: { type: 'int', primaryKey: true },
+      b: { type: 'int', primaryKey: true },
+      seq: { type: 'int', identity: true },
+      ser: 'serial',
+      name: { type: 'text', notNull: true },
+      code: { type: 'text', unique: true },
+    });
+    await Strict.createTable();
+    // Keys, identity and serial columns are NOT NULL without the model saying so; a unique one is not.
+    assert.deepStrictEqual((await Strict.diffSchema()).mismatchedNotNull, []);
+
+    await orm.raw('ALTER TABLE strictness ALTER COLUMN name DROP NOT NULL');
+    await orm.raw('ALTER TABLE strictness ALTER COLUMN code SET NOT NULL');
+    const { diff, applied } = await Strict.syncSchema();
+    assert.deepStrictEqual(diff.mismatchedNotNull, [
+      { name: 'name', modelNotNull: true, liveNotNull: false },
+      { name: 'code', modelNotNull: false, liveNotNull: true },
+    ]);
+    assert.deepStrictEqual(applied, []);
+    // A column can differ in both its type and NOT NULL.
+    const both = await orm.model('strictness', { name: { type: 'int', notNull: true } }).diffSchema();
+    assert.deepStrictEqual([both.mismatched.length, both.mismatchedNotNull.length], [1, 1]);
+    await Strict.dropTable();
+  });
+
   await run('syncSchema adds columns with their constraints, and indexes', async () => {
     await orm.raw('CREATE TABLE grown (id INT)');
     await orm.raw('INSERT INTO grown VALUES (1)');
@@ -829,7 +857,14 @@ const callOutside = (fn) => outside.runInAsyncScope(fn);
     const { relaxedNotNull, unsupported, applied } = await Grown.syncSchema();
     assert.deepStrictEqual([relaxedNotNull, unsupported, applied.length], [['owner'], ['seq'], 4]);
     assert.deepStrictEqual(await Grown.select().all(), [{ id: 1, state: 'new', code: null, owner: null }]);
-    assert.deepStrictEqual((await Grown.syncSchema()).applied, []);
+    const again = await Grown.syncSchema();
+    assert.deepStrictEqual(again.applied, []);
+    // The column that was added nullable stays reported until the table has the constraint.
+    const owner = { name: 'owner', modelNotNull: true, liveNotNull: false };
+    assert.deepStrictEqual(again.diff.mismatchedNotNull, [owner]);
+    await orm.raw('UPDATE grown SET owner = 1');
+    await orm.raw('ALTER TABLE grown ALTER COLUMN owner SET NOT NULL');
+    assert.deepStrictEqual((await Grown.diffSchema()).mismatchedNotNull, []);
     await Grown.dropTable();
 
     const spelled = { a: 'varchar(20)', b: 'numeric(10, 2)', c: 'timestamptz', d: 'jsonb', e: 'int[]', f: 'bytea', g: 'smallint', h: 'char(3)', i: 'real', j: 'decimal', k: 'integer' };
