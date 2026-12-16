@@ -8,32 +8,65 @@
 // database dialect or identity is involved.
 
 const { AsyncLocalStorage } = require('async_hooks');
-const { connect } = require('nusadb');
+const { connect, Pool } = require('nusadb');
 
 // A connection holds one transaction at a time, so everything an `Orm` sends goes through a scope:
-// the connection itself (depth 0), or an open transaction or savepoint on it. `last` settles when
-// the transactions started in the scope so far are over; what comes later in the scope waits for it.
-const connectionScopes = new WeakMap();
+// its source, which is the connection or the pool it was made with (depth 0), or an open transaction
+// or savepoint. `last` settles when the transactions started in the scope so far are over; what comes
+// later in the scope waits for it. A pool's own scope has no connection, and nothing waits in it.
+const sourceScopes = new WeakMap();
 
 /** The innermost transaction scope the running code was called from. */
 const callerScope = new AsyncLocalStorage();
 
-function connectionScope(conn) {
-  let scope = connectionScopes.get(conn);
+function sourceScope(source) {
+  let scope = sourceScopes.get(source);
   if (!scope) {
-    scope = { conn, depth: 0, finished: false, last: null, outer: null };
-    connectionScopes.set(conn, scope);
+    const conn = isPool(source) ? null : source;
+    scope = { source, conn, depth: 0, finished: false, last: null, parent: null, outer: null };
+    sourceScopes.set(source, scope);
   }
   return scope;
 }
 
-/** `scope`, or the nearest one around it whose transaction is still open. */
-function openScope(scope) {
+function isPool(source) {
+  return typeof source.acquire === 'function';
+}
+
+/** `scope`, or the nearest one along `link` whose transaction is still open. */
+function openScope(scope, link) {
   let open = scope;
   while (open && open.finished) {
-    open = open.outer;
+    open = open[link];
   }
   return open || null;
+}
+
+function isWithin(scope, ancestor) {
+  for (let s = scope; s; s = s.parent) {
+    if (s === ancestor) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const ISOLATION_LEVELS = ['read uncommitted', 'read committed', 'repeatable read', 'serializable'];
+
+/** The `BEGIN` for the options of a transaction. */
+function beginSql({ isolation, readOnly } = {}) {
+  let begin = 'BEGIN';
+  if (isolation !== undefined) {
+    const level = String(isolation).toLowerCase();
+    if (!ISOLATION_LEVELS.includes(level)) {
+      throw new TypeError(`nusadb-orm: unknown isolation level '${isolation}'`);
+    }
+    begin += ` ISOLATION LEVEL ${level.toUpperCase()}`;
+  }
+  if (readOnly !== undefined) {
+    begin += readOnly ? ' READ ONLY' : ' READ WRITE';
+  }
+  return begin;
 }
 
 /** Quote an SQL identifier (double-quote, doubling any embedded quote). */
@@ -50,6 +83,52 @@ function quoteIdent(name) {
  */
 function quoteString(value) {
   return `'${String(value).replace(/'/g, "''")}'`;
+}
+
+/** Quote a table name, with its schema when it has one. */
+function quoteTable(table, schema) {
+  return schema ? `${quoteIdent(schema)}.${quoteIdent(table)}` : quoteIdent(table);
+}
+
+/** Split `table.column` when it names one of `tables`; any other name is a plain column. */
+function splitColumn(name, tables) {
+  const text = String(name);
+  const table = tables.find((t) => text.startsWith(`${t}.`) && text.length > t.length + 1);
+  return table === undefined ? { column: text } : { table, column: text.slice(table.length + 1) };
+}
+
+/** A piece of SQL to be used as it is, such as the default `sql('now()')`. */
+class SqlExpression {
+  constructor(text) {
+    this.text = String(text);
+  }
+}
+
+function sql(text) {
+  return new SqlExpression(text);
+}
+
+/** A column default as SQL: an `sql()` expression, or a value written as a literal. */
+function defaultSql(name, value, type) {
+  if (value instanceof SqlExpression) {
+    return value.text;
+  }
+  if (value === null) {
+    return 'NULL';
+  }
+  if (/^jsonb?$/i.test(type)) {
+    return quoteString(JSON.stringify(value));
+  }
+  if (typeof value === 'boolean') {
+    return value ? 'TRUE' : 'FALSE';
+  }
+  if (typeof value === 'bigint' || Number.isFinite(value)) {
+    return String(value);
+  }
+  if (typeof value === 'string') {
+    return quoteString(value);
+  }
+  throw new TypeError(`nusadb-orm: the default of column '${name}' has no literal form; write it with sql()`);
 }
 
 /** Decode a text cell into a JS value, preferring the server's column type, then the model's. */
@@ -165,8 +244,8 @@ function buildInList(col, op, values, empty, params) {
 }
 
 /** Build the SQL for one column condition, appending any bound values to `params`. */
-function buildCondition(column, spec, params) {
-  const col = quoteIdent(column);
+function buildCondition(column, spec, params, quoteColumn) {
+  const col = quoteColumn(column);
   if (!isOperatorSpec(spec)) {
     // Plain value: equality, or `IS NULL` when the value is null.
     if (spec === null || spec === undefined) {
@@ -210,22 +289,22 @@ function buildCondition(column, spec, params) {
  * An empty `$or` matches nothing, like an empty `in`: dropping it would widen the statement to every
  * row. For the same reason an `$or` alternative without a condition is an error.
  */
-function buildClause(where, params) {
+function buildClause(where, params, quoteColumn) {
   const parts = [];
   for (const [key, val] of Object.entries(where || {})) {
     if (key === '$or' && val) {
-      const sub = val.map((w) => buildClause(w, params));
+      const sub = val.map((w) => buildClause(w, params, quoteColumn));
       if (sub.some((clause) => !clause)) {
         throw new Error('nusadb-orm: an $or alternative has no condition, so it would match every row');
       }
       parts.push(sub.length ? `(${sub.join(' OR ')})` : 'FALSE');
     } else if (key === '$or' || key === '$and') {
-      const sub = (val || []).map((w) => buildClause(w, params)).filter(Boolean);
+      const sub = (val || []).map((w) => buildClause(w, params, quoteColumn)).filter(Boolean);
       if (sub.length) {
         parts.push(`(${sub.join(' AND ')})`);
       }
     } else {
-      parts.push(buildCondition(key, val, params));
+      parts.push(buildCondition(key, val, params, quoteColumn));
     }
   }
   return parts.join(' AND ');
@@ -237,8 +316,8 @@ function buildClause(where, params) {
  * `{ balance: { gt: 100 }, name: { like: 'a%' }, id: { in: [1, 2] }, age: { between: [18, 65] },
  * deleted: { isNull: true } }`; `$or`/`$and` group keys nest (see {@link buildClause}).
  */
-function buildWhere(where, params) {
-  const clause = buildClause(where, params);
+function buildWhere(where, params, quoteColumn) {
+  const clause = buildClause(where, params, quoteColumn);
   return clause ? ` WHERE ${clause}` : '';
 }
 
@@ -272,28 +351,80 @@ function ddlType(type) {
 // spelling (e.g. a `BOOL` column reports as `boolean`, an `INT` column as `integer`).
 const CATALOG_TYPES = {
   int: 'integer',
+  int4: 'integer',
   bigint: 'bigint',
-  text: 'text',
+  int8: 'bigint',
+  int2: 'smallint',
   bool: 'boolean',
-  boolean: 'boolean',
   float: 'double precision',
-  numeric: 'numeric',
+  float8: 'double precision',
+  double: 'double precision',
+  float4: 'real',
+  decimal: 'numeric',
+  varchar: 'character varying',
+  char: 'character',
+  varbit: 'bit varying',
   timestamp: 'timestamp without time zone',
-  date: 'date',
+  timestamptz: 'timestamp with time zone',
   time: 'time without time zone',
-  uuid: 'uuid',
-  json: 'json',
+  timetz: 'time with time zone',
 };
 
 /** The `information_schema.columns.data_type` a model column of `type` is expected to report as. */
 function catalogType(type) {
-  const t = String(type).toLowerCase();
-  return CATALOG_TYPES[t] || t;
+  // The catalog reports a length or precision in columns of its own, and any array as `ARRAY`.
+  const t = String(type).toLowerCase().replace(/\([^)]*\)/g, ' ').replace(/\s+/g, ' ').trim();
+  return t.endsWith(']') ? 'array' : CATALOG_TYPES[t] || t;
 }
 
 /** A column's declared type name, accepting either `'int'` or `{ type: 'int', ... }`. */
 function specType(spec) {
   return typeof spec === 'string' ? spec : spec.type;
+}
+
+const FOREIGN_KEY_ACTIONS = ['no action', 'restrict', 'cascade', 'set null', 'set default'];
+
+/** The `REFERENCES` clause of a column; `references` is a table name, a model, or an object. */
+function referencesSql(references) {
+  const ref =
+    typeof references === 'string' || references instanceof Model ? { table: references } : references;
+  const table = ref.table instanceof Model ? ref.table._tableSql() : quoteTable(ref.table, ref.schema);
+  let clause = `REFERENCES ${table} (${quoteIdent(ref.column || 'id')})`;
+  for (const [event, action] of [['DELETE', ref.onDelete], ['UPDATE', ref.onUpdate]]) {
+    if (action === undefined) {
+      continue;
+    }
+    if (!FOREIGN_KEY_ACTIONS.includes(String(action).toLowerCase())) {
+      throw new TypeError(`nusadb-orm: unknown foreign key action '${action}'`);
+    }
+    clause += ` ON ${event} ${action.toUpperCase()}`;
+  }
+  return clause;
+}
+
+/** The definition of one column, for `CREATE TABLE` and `ADD COLUMN`. */
+function columnSql(name, spec, notNull) {
+  let def = `${quoteIdent(name)} ${ddlType(spec.type)}`;
+  if (spec.identity) {
+    const mode = spec.identity === true ? 'always' : String(spec.identity).toLowerCase();
+    if (mode !== 'always' && mode !== 'by default') {
+      throw new TypeError(`nusadb-orm: unknown identity '${spec.identity}' of column '${name}'`);
+    }
+    def += ` GENERATED ${mode.toUpperCase()} AS IDENTITY`;
+  }
+  if (notNull) {
+    def += ' NOT NULL';
+  }
+  if (spec.default !== undefined) {
+    def += ` DEFAULT ${defaultSql(name, spec.default, spec.type)}`;
+  }
+  if (spec.unique) {
+    def += ' UNIQUE';
+  }
+  if (spec.references) {
+    def += ` ${referencesSql(spec.references)}`;
+  }
+  return def;
 }
 
 /** A stable string form of a key value, so a 64-bit `BigInt` id and a `Number` id match by value. */
@@ -385,6 +516,7 @@ class SelectBuilder {
     this._columns = null;
     this._rawColumns = false;
     this._joins = [];
+    this._joinedTables = [];
     this._groupBy = [];
     this._having = [];
     this._setOps = [];
@@ -399,8 +531,9 @@ class SelectBuilder {
 
   /**
    * Restrict the projection to these columns (default `*`). Accepts column names as varargs or an
-   * array; each is quoted as an identifier. Use this with `.join()` so duplicate column names across
-   * the joined tables don't collide when the result rows are keyed by column name.
+   * array; each is quoted as an identifier. With `.join()`, name a column both tables have as
+   * `'table.column'`, and rename one of two columns of the same name with an object:
+   * `.columns('pet.name', { owner: 'account.name' })`.
    */
   columns(...cols) {
     this._columns = cols.flat();
@@ -428,35 +561,78 @@ class SelectBuilder {
    * Add an `INNER JOIN <table> ON <on>`. The `on` fragment is raw SQL — reference columns with
    * table-qualified, quoted identifiers (e.g. `"orders"."user_id" = "users"."id"`) to avoid
    * ambiguity, and pair with `.columns()` to project specific columns when both sides share a name.
+   * `table` is a table name, or a model, which brings its schema along.
    * For declared model relationships prefer `.include()` (N+1-free), which is the ergonomic path.
    */
   join(table, on) {
-    this._joins.push(`INNER JOIN ${quoteIdent(table)} ON ${on}`);
-    return this;
+    return this._join('INNER', table, ` ON ${on}`);
   }
 
   /** Add a `LEFT JOIN <table> ON <on>` (see {@link join} for the `on` form). */
   leftJoin(table, on) {
-    this._joins.push(`LEFT JOIN ${quoteIdent(table)} ON ${on}`);
-    return this;
+    return this._join('LEFT', table, ` ON ${on}`);
   }
 
   /** Add a `RIGHT JOIN <table> ON <on>` (see {@link join} for the `on` form). */
   rightJoin(table, on) {
-    this._joins.push(`RIGHT JOIN ${quoteIdent(table)} ON ${on}`);
-    return this;
+    return this._join('RIGHT', table, ` ON ${on}`);
   }
 
   /** Add a `FULL JOIN <table> ON <on>` (see {@link join} for the `on` form). */
   fullJoin(table, on) {
-    this._joins.push(`FULL JOIN ${quoteIdent(table)} ON ${on}`);
-    return this;
+    return this._join('FULL', table, ` ON ${on}`);
   }
 
   /** Add a `CROSS JOIN <table>` (cartesian product; no `ON` clause). */
   crossJoin(table) {
-    this._joins.push(`CROSS JOIN ${quoteIdent(table)}`);
+    return this._join('CROSS', table, '');
+  }
+
+  _join(kind, table, on) {
+    const isModel = table instanceof Model;
+    this._joins.push(`${kind} JOIN ${isModel ? table._tableSql() : quoteIdent(table)}${on}`);
+    this._joinedTables.push(isModel ? table.table : String(table));
     return this;
+  }
+
+  _quoteColumn(name) {
+    return this.model._quoteColumn(name, this._joinedTables);
+  }
+
+  /** The name a selected column has in the result. */
+  _resultName(name) {
+    return this.model._splitColumn(name, this._joinedTables).column;
+  }
+
+  /** The projection of `.columns()` as `{ name, sql, plain }`, `name` being the result key. */
+  _projection() {
+    return this._columns.flatMap((entry) => {
+      if (typeof entry === 'object' && entry !== null) {
+        return Object.entries(entry).map(([name, column]) => ({
+          name,
+          sql: `${this._quoteColumn(column)} AS ${quoteIdent(name)}`,
+          plain: false,
+        }));
+      }
+      const name = this._resultName(entry);
+      return [{ name, sql: this._quoteColumn(entry), plain: name === String(entry) }];
+    });
+  }
+
+  /** Rows are keyed by column name, so of two columns with one name the first would get lost. */
+  _checkProjection() {
+    if (!this._columns || this._rawColumns) {
+      return;
+    }
+    const seen = new Map();
+    for (const { name, plain } of this._projection()) {
+      if (seen.has(name) && !(plain && seen.get(name))) {
+        throw new Error(
+          `nusadb-orm: two selected columns are named '${name}'; rename one, as in columns({ other: 'table.${name}' })`
+        );
+      }
+      seen.set(name, plain);
+    }
   }
 
   /**
@@ -536,11 +712,11 @@ class SelectBuilder {
    * terminals; appends any bound `where` values to `params`.
    */
   _fromAndWhere(params) {
-    let sql = ` FROM ${quoteIdent(this.model.table)}`;
+    let sql = ` FROM ${this.model._tableSql()}`;
     for (const j of this._joins) {
       sql += ` ${j}`;
     }
-    sql += buildWhere(this._where, params);
+    sql += buildWhere(this._where, params, (name) => this._quoteColumn(name));
     return sql;
   }
 
@@ -552,12 +728,12 @@ class SelectBuilder {
   _buildCore(params) {
     let cols = '*';
     if (this._columns && this._columns.length) {
-      cols = this._columns.map((c) => (this._rawColumns ? c : quoteIdent(c))).join(', ');
+      cols = (this._rawColumns ? this._columns : this._projection().map((c) => c.sql)).join(', ');
     }
     let sql = `SELECT ${this._distinct ? 'DISTINCT ' : ''}${cols}`;
     sql += this._fromAndWhere(params);
     if (this._groupBy.length) {
-      sql += ` GROUP BY ${this._groupBy.map(quoteIdent).join(', ')}`;
+      sql += ` GROUP BY ${this._groupBy.map((c) => this._quoteColumn(c)).join(', ')}`;
     }
     if (this._having.length) {
       const rendered = this._having.map((h) => {
@@ -588,7 +764,7 @@ class SelectBuilder {
   _buildQuery(params) {
     let sql = this._buildCombined(params);
     if (this._order.length) {
-      const order = this._order.map(([c, d]) => `${quoteIdent(c)} ${d}`).join(', ');
+      const order = this._order.map(([c, d]) => `${this._quoteColumn(c)} ${d}`).join(', ');
       sql += ` ORDER BY ${order}`;
     }
     if (this._limit != null) {
@@ -602,6 +778,7 @@ class SelectBuilder {
   }
 
   async all() {
+    this._checkProjection();
     const params = [];
     const sql = this._buildQuery(params);
     const res = await this.model.orm.raw(sql, params);
@@ -623,13 +800,17 @@ class SelectBuilder {
   }
 
   /**
-   * Run an aggregate `SELECT <expr> FROM ...` over the rows of this query and return the first cell.
+   * Run `SELECT <fn>(<column>) FROM ...` (`*` without a column) over the rows of this query and return the first cell.
    * `orderBy`/`limit`/`offset` do not count: a page and its total come from the same builder.
    */
-  async _aggregate(expr) {
+  async _aggregate(fn, column) {
     const params = [];
     let from;
+    let argument = column === undefined ? '*' : this._quoteColumn(column);
     if (this._distinct || this._groupBy.length || this._having.length || this._setOps.length) {
+      if (column !== undefined) {
+        argument = quoteIdent(this._resultName(column));
+      }
       // These decide which rows there are, so aggregate over the query instead of the table.
       const query = Object.create(this);
       if (!this._columns && this._groupBy.length) {
@@ -639,7 +820,7 @@ class SelectBuilder {
     } else {
       from = this._fromAndWhere(params);
     }
-    const sql = `SELECT ${expr}${from}`;
+    const sql = `SELECT ${fn}(${argument})${from}`;
     const res = await this.model.orm.raw(sql, params);
     if (!res.rows.length) {
       return { cell: null, type: null };
@@ -649,7 +830,7 @@ class SelectBuilder {
 
   /** Count the rows of this query, without its `limit`/`offset`. Returns a JS number. */
   async count() {
-    const { cell } = await this._aggregate('count(*)');
+    const { cell } = await this._aggregate('count');
     return cell == null ? 0 : Number(cell);
   }
 
@@ -658,25 +839,25 @@ class SelectBuilder {
    * exactly; a larger whole sum is a BigInt and a longer decimal one its text.
    */
   async sum(column) {
-    const { cell } = await this._aggregate(`sum(${quoteIdent(column)})`);
+    const { cell } = await this._aggregate('sum', column);
     return cell == null ? null : decodeSum(cell);
   }
 
   /** Arithmetic mean of `column` as the nearest number, or `null` when there are no rows. */
   async avg(column) {
-    const { cell } = await this._aggregate(`avg(${quoteIdent(column)})`);
+    const { cell } = await this._aggregate('avg', column);
     return cell == null ? null : Number(cell);
   }
 
   /** Minimum of `column` (typed by the server's column type), or `null` when there are no rows. */
   async min(column) {
-    const { cell, type } = await this._aggregate(`min(${quoteIdent(column)})`);
+    const { cell, type } = await this._aggregate('min', column);
     return cell == null ? null : decodeCell(cell, type);
   }
 
   /** Maximum of `column` (typed by the server's column type), or `null` when there are no rows. */
   async max(column) {
-    const { cell, type } = await this._aggregate(`max(${quoteIdent(column)})`);
+    const { cell, type } = await this._aggregate('max', column);
     return cell == null ? null : decodeCell(cell, type);
   }
 }
@@ -714,7 +895,7 @@ class FilteredWrite extends Writable {
 
   /** The `WHERE` clause, or an error when there is no condition and no `.all()`. */
   _buildFilter(params) {
-    const clause = buildWhere(this._where, params);
+    const clause = buildWhere(this._where, params, (name) => this.model._quoteColumn(name));
     if (!clause && !this._all) {
       throw new Error(
         `nusadb-orm: this would change every row of '${this.model.table}'; add a where() condition, or all() if that is meant`
@@ -724,23 +905,103 @@ class FilteredWrite extends Writable {
   }
 }
 
-class InsertBuilder extends Writable {
-  constructor(model, data) {
+// Parameters sent in one statement. The protocol allows 65535; smaller statements take less memory
+// at a time and are not slower per row.
+const MAX_INSERT_PARAMS = 10000;
+
+/** Inserts `rows` in as few statements as possible, all of them or none. */
+class InsertManyBuilder extends Writable {
+  constructor(model, rows, conflict = null) {
     super();
     this.model = model;
-    this.data = data;
+    this.rows = rows;
+    this.conflict = conflict;
   }
 
   async _run() {
-    const cols = Object.keys(this.data);
-    const params = cols.map((c) => this.data[c]);
-    const placeholders = cols.map((_, i) => `$${i + 1}`);
-    const sql =
-      `INSERT INTO ${quoteIdent(this.model.table)} (${cols.map(quoteIdent).join(', ')}) ` +
-      `VALUES (${placeholders.join(', ')}) RETURNING *`;
-    const res = await this.model.orm.raw(sql, params);
-    const objs = rowsToObjects(res, this.model);
-    return objs.length ? objs[0] : null;
+    if (!Array.isArray(this.rows)) {
+      throw new TypeError('nusadb-orm: the rows to insert have to be an array');
+    }
+    const columns = [...new Set(this.rows.flatMap((row) => Object.keys(row)))];
+    const onConflict = this.conflict && this.rows.length ? this._onConflict(columns) : '';
+    // A row without any column takes a statement of its own (`DEFAULT VALUES`).
+    const size = columns.length ? Math.max(1, Math.floor(MAX_INSERT_PARAMS / columns.length)) : 1;
+    const chunks = [];
+    for (let i = 0; i < this.rows.length; i += size) {
+      chunks.push(this.rows.slice(i, i + size));
+    }
+    const insertAll = async (orm) => {
+      const inserted = [];
+      for (const chunk of chunks) {
+        const params = [];
+        const statement = this._statement(chunk, columns, params);
+        const res = await orm.raw(`${statement}${onConflict} RETURNING *`, params);
+        for (const row of rowsToObjects(res, this.model)) {
+          inserted.push(row);
+        }
+      }
+      return inserted;
+    };
+    return chunks.length > 1 ? this.model.orm.transaction(insertAll) : insertAll(this.model.orm);
+  }
+
+  _statement(rows, columns, params) {
+    const into = `INSERT INTO ${this.model._tableSql()}`;
+    if (!columns.length) {
+      return `${into} DEFAULT VALUES`;
+    }
+    const values = rows.map((row) => {
+      const cells = columns.map((c) => {
+        // A column only other rows have keeps its default here.
+        if (!Object.prototype.hasOwnProperty.call(row, c)) {
+          return 'DEFAULT';
+        }
+        params.push(row[c]);
+        return `$${params.length}`;
+      });
+      return `(${cells.join(', ')})`;
+    });
+    return `${into} (${columns.map(quoteIdent).join(', ')}) VALUES ${values.join(', ')}`;
+  }
+
+  /** The `ON CONFLICT` clause of an upsert; `columns` are those the rows have. */
+  _onConflict(columns) {
+    const on = this.conflict.on === undefined ? this.model._primaryKey() : [this.conflict.on].flat();
+    const update =
+      this.conflict.update === undefined
+        ? columns.filter((c) => !on.includes(c))
+        : [this.conflict.update].flat();
+    if (!on.length) {
+      throw new Error(
+        `nusadb-orm: upsert on '${this.model.table}' needs { on: [columns] }, as the model declares no primary key`
+      );
+    }
+    const absent = [...on, ...update].find((c) => !columns.includes(c));
+    if (absent !== undefined) {
+      throw new Error(`nusadb-orm: the upsert uses the column '${absent}', which the data does not have`);
+    }
+    // A column left out of a row would overwrite the stored value with the column's default.
+    if (this.rows.some((row) => Object.keys(row).length !== columns.length)) {
+      throw new Error('nusadb-orm: the rows of an upsert have to have the same columns');
+    }
+    const target = ` ON CONFLICT (${on.map(quoteIdent).join(', ')})`;
+    if (!update.length) {
+      return `${target} DO NOTHING`;
+    }
+    const sets = update.map((c) => `${quoteIdent(c)} = excluded.${quoteIdent(c)}`);
+    return `${target} DO UPDATE SET ${sets.join(', ')}`;
+  }
+}
+
+/** Inserts one row and resolves to it, or to `null` when an upsert left the stored row as it is. */
+class InsertBuilder extends InsertManyBuilder {
+  constructor(model, data, conflict) {
+    super(model, [data], conflict);
+  }
+
+  async _run() {
+    const rows = await super._run();
+    return rows.length ? rows[0] : null;
   }
 }
 
@@ -756,7 +1017,7 @@ class UpdateBuilder extends FilteredWrite {
       params.push(this.data[c]);
       return `${quoteIdent(c)} = $${params.length}`;
     });
-    let sql = `UPDATE ${quoteIdent(this.model.table)} SET ${sets.join(', ')}`;
+    let sql = `UPDATE ${this.model._tableSql()} SET ${sets.join(', ')}`;
     sql += this._buildFilter(params);
     sql += ' RETURNING *';
     const res = await this.model.orm.raw(sql, params);
@@ -767,7 +1028,7 @@ class UpdateBuilder extends FilteredWrite {
 class DeleteBuilder extends FilteredWrite {
   async _run() {
     const params = [];
-    let sql = `DELETE FROM ${quoteIdent(this.model.table)}`;
+    let sql = `DELETE FROM ${this.model._tableSql()}`;
     sql += this._buildFilter(params);
     sql += ' RETURNING *';
     const res = await this.model.orm.raw(sql, params);
@@ -777,11 +1038,61 @@ class DeleteBuilder extends FilteredWrite {
 
 /** A table mapping: its name plus a `{ column: type }` map used as a decode fallback. */
 class Model {
-  constructor(orm, table, columns) {
+  constructor(orm, table, columns, options = {}) {
     this.orm = orm;
     this.table = table;
+    this.schema = options.schema || null;
     this.columns = columns || {};
+    this.unique = options.unique || [];
+    this.indexes = options.indexes || [];
     this.relations = {};
+  }
+
+  _tableSql() {
+    return quoteTable(this.table, this.schema);
+  }
+
+  /** Split `table.column`, unless the model has a column of that very name. */
+  _splitColumn(name, joinedTables = []) {
+    return Object.prototype.hasOwnProperty.call(this.columns, name)
+      ? { column: String(name) }
+      : splitColumn(name, [this.table, ...joinedTables]);
+  }
+
+  _quoteColumn(name, joinedTables) {
+    const { table, column } = this._splitColumn(name, joinedTables);
+    return table === undefined ? quoteIdent(column) : `${quoteIdent(table)}.${quoteIdent(column)}`;
+  }
+
+  /** The declared columns as `[name, spec]`, a bare type name turned into a spec. */
+  _specs() {
+    return Object.entries(this.columns).map(([name, raw]) => [
+      name,
+      typeof raw === 'string' ? { type: raw } : raw,
+    ]);
+  }
+
+  _primaryKey() {
+    return this._specs()
+      .filter(([, spec]) => spec.primaryKey)
+      .map(([name]) => name);
+  }
+
+  /**
+   * The declared indexes as `{ name, columns, unique }`. An index name is unique in the whole
+   * database, so the default one holds the schema and the table.
+   */
+  _indexes() {
+    const single = this._specs()
+      .filter(([, spec]) => spec.index)
+      .map(([name]) => ({ columns: [name] }));
+    return [...single, ...this.indexes].map(({ name, columns, unique = false }) => ({
+      name:
+        name ||
+        [this.schema, this.table, ...columns, unique ? 'key' : 'idx'].filter(Boolean).join('_'),
+      columns,
+      unique,
+    }));
   }
 
   select() {
@@ -854,50 +1165,65 @@ class Model {
 
   /** The `CREATE TABLE` SQL for this model's columns (see {@link createTable}). */
   createTableSql(options = {}) {
-    const defs = [];
-    const pks = [];
-    for (const [name, raw] of Object.entries(this.columns)) {
-      const spec = typeof raw === 'string' ? { type: raw } : raw;
-      let def = `${quoteIdent(name)} ${ddlType(spec.type)}`;
-      if (spec.notNull || spec.primaryKey) {
-        def += ' NOT NULL';
-      }
-      defs.push(def);
-      if (spec.primaryKey) {
-        pks.push(quoteIdent(name));
-      }
-    }
+    const defs = this._specs().map(([name, spec]) =>
+      columnSql(name, spec, spec.notNull || spec.primaryKey)
+    );
+    const pks = this._primaryKey();
     if (pks.length) {
-      defs.push(`PRIMARY KEY (${pks.join(', ')})`);
+      defs.push(`PRIMARY KEY (${pks.map(quoteIdent).join(', ')})`);
+    }
+    for (const columns of this.unique) {
+      defs.push(`UNIQUE (${columns.map(quoteIdent).join(', ')})`);
     }
     const ifNotExists = options.ifNotExists ? 'IF NOT EXISTS ' : '';
-    return `CREATE TABLE ${ifNotExists}${quoteIdent(this.table)} (${defs.join(', ')})`;
+    return `CREATE TABLE ${ifNotExists}${this._tableSql()} (${defs.join(', ')})`;
+  }
+
+  /** The `CREATE INDEX` statements for this model's indexes, which {@link createTable} runs too. */
+  createIndexSql(options = {}) {
+    return this._indexes().map(({ name, columns, unique }) => {
+      const ifNotExists = options.ifNotExists ? 'IF NOT EXISTS ' : '';
+      const on = `${this._tableSql()} (${columns.map(quoteIdent).join(', ')})`;
+      return `CREATE ${unique ? 'UNIQUE ' : ''}INDEX ${ifNotExists}${quoteIdent(name)} ON ${on}`;
+    });
   }
 
   /**
-   * Create the table from the model's column definitions (R&I NORM-v2). Each column is `'int'` or
-   * `{ type, notNull, primaryKey }`; a `primaryKey` (or `notNull`) column is `NOT NULL`, and the
-   * primary-key columns form a `PRIMARY KEY (...)`. Pass `{ ifNotExists: true }` to skip if present.
+   * Create the table from the model's column definitions, with its indexes. Each column is `'int'` or
+   * `{ type, notNull, primaryKey, identity, default, unique, references, index }`; a `primaryKey` (or
+   * `notNull`) column is `NOT NULL`, and the primary-key columns form a `PRIMARY KEY (...)`. Pass
+   * `{ ifNotExists: true }` to skip what is present.
    */
   async createTable(options = {}) {
-    await this.orm.raw(this.createTableSql(options));
+    const statements = [this.createTableSql(options), ...this.createIndexSql(options)];
+    const runAll = async (orm) => {
+      for (const statement of statements) {
+        await orm.raw(statement);
+      }
+    };
+    await (statements.length > 1 ? this.orm.transaction(runAll) : runAll(this.orm));
   }
 
   /**
    * Compare the model's declared columns against the live table via `information_schema` (NORM-v3,
    * R43-B.04). Returns `{ exists, missing, extra, mismatched }`: `missing` are model columns absent
-   * from the table (candidates for `ADD COLUMN`), `extra` are live columns not in the model, and
-   * `mismatched` are columns whose live `data_type` differs from the model's. Only additive changes
+   * from the table (candidates for `ADD COLUMN`), `extra` are live columns not in the model,
+   * `mismatched` are columns whose live `data_type` differs from the model's, and `missingIndexes`
+   * names the declared indexes the table lacks. Only additive changes
    * are ever generated automatically (see {@link migrationPlan}); drops and type changes are
    * reported for a human to decide, since they can lose data.
    */
   async diffSchema() {
+    // Without a schema, the table is the one its bare name finds: in the current schema or `public`.
     const res = await this.orm.raw(
-      'SELECT column_name, data_type, is_nullable FROM information_schema.columns ' +
+      'SELECT column_name, data_type, is_nullable, table_schema, current_schema() ' +
+        'FROM information_schema.columns ' +
         `WHERE table_name = ${quoteString(this.table)} ORDER BY ordinal_position`
     );
+    const candidates = this.schema ? [this.schema] : [res.rows.length && res.rows[0][4], 'public'];
+    const schema = candidates.find((name) => res.rows.some((row) => row[3] === name));
     const live = new Map();
-    for (const row of res.rows) {
+    for (const row of res.rows.filter((r) => r[3] === schema)) {
       live.set(String(row[0]), {
         dataType: String(row[1]).toLowerCase(),
         nullable: String(row[2]).toUpperCase() === 'YES',
@@ -905,8 +1231,7 @@ class Model {
     }
     const missing = [];
     const mismatched = [];
-    for (const [name, raw] of Object.entries(this.columns)) {
-      const spec = typeof raw === 'string' ? { type: raw } : raw;
+    for (const [name, spec] of this._specs()) {
       const col = live.get(name);
       if (!col) {
         missing.push({ name, spec });
@@ -917,57 +1242,103 @@ class Model {
     const extra = [...live.keys()].filter(
       (name) => !Object.prototype.hasOwnProperty.call(this.columns, name)
     );
-    return { exists: live.size > 0, missing, extra, mismatched };
+    let missingIndexes = this._indexes().map((index) => index.name);
+    if (live.size && missingIndexes.length) {
+      const found = await this.orm.raw(
+        'SELECT index_name FROM information_schema.statistics ' +
+          `WHERE table_schema = ${quoteString(schema)} AND table_name = ${quoteString(this.table)}`
+      );
+      const present = new Set(found.rows.map((row) => String(row[0])));
+      missingIndexes = missingIndexes.filter((name) => !present.has(name));
+    }
+    return { exists: live.size > 0, missing, extra, mismatched, missingIndexes };
   }
 
   /**
    * Build the additive migration statements that bring the live table in line with the model
    * (NORM-v3, R43-B.04): a `CREATE TABLE` when the table is absent, otherwise an `ADD COLUMN` per
-   * missing column. A missing `NOT NULL` column is added **nullable** on an existing table (adding a
-   * `NOT NULL` column without a default would fail on a populated table); the `relaxedNotNull` list
-   * names those so a follow-up backfill + constraint can be done deliberately. Drops (`diff.extra`)
-   * and type changes (`diff.mismatched`) are never emitted. Returns `{ statements, diff,
-   * relaxedNotNull }`.
+   * missing column; then a `CREATE INDEX` per missing index. A missing `NOT NULL` column without a
+   * default is added **nullable** on an existing table (it would fail on a populated one); the
+   * `relaxedNotNull` list names those so a follow-up backfill + constraint can be done deliberately.
+   * `unsupported` names the missing identity columns, which cannot be added to an existing table.
+   * Drops (`diff.extra`) and type changes (`diff.mismatched`) are never emitted, and constraints and
+   * defaults of columns that exist are not compared. Returns `{ statements, diff, relaxedNotNull,
+   * unsupported }`.
    */
   async migrationPlan() {
     const diff = await this.diffSchema();
+    if (!diff.exists) {
+      const statements = [this.createTableSql(), ...this.createIndexSql()];
+      return { statements, diff, relaxedNotNull: [], unsupported: [] };
+    }
     const statements = [];
     const relaxedNotNull = [];
-    if (!diff.exists) {
-      statements.push(this.createTableSql());
-    } else {
-      for (const { name, spec } of diff.missing) {
-        const stmt = `ALTER TABLE ${quoteIdent(this.table)} ADD COLUMN ${quoteIdent(name)} ${ddlType(spec.type)}`;
-        if (spec.notNull || spec.primaryKey) {
-          relaxedNotNull.push(name);
-        }
-        statements.push(stmt);
+    const unsupported = [];
+    for (const { name, spec } of diff.missing) {
+      if (spec.identity) {
+        unsupported.push(name);
+        continue;
       }
+      const required = Boolean(spec.notNull || spec.primaryKey);
+      const filled = spec.default !== undefined && spec.default !== null;
+      if (required && !filled) {
+        relaxedNotNull.push(name);
+      }
+      statements.push(
+        `ALTER TABLE ${this._tableSql()} ADD COLUMN ${columnSql(name, spec, required && filled)}`
+      );
     }
-    return { statements, diff, relaxedNotNull };
+    const indexSql = this.createIndexSql();
+    this._indexes().forEach((index, i) => {
+      if (diff.missingIndexes.includes(index.name) && !index.columns.some((c) => unsupported.includes(c))) {
+        statements.push(indexSql[i]);
+      }
+    });
+    return { statements, diff, relaxedNotNull, unsupported };
   }
 
   /**
-   * Apply the additive {@link migrationPlan} (create the table or add missing columns) and return
-   * `{ applied, diff, relaxedNotNull }` where `applied` is the statements that ran. A no-op (empty
-   * `applied`) when the table already matches the model's columns.
+   * Apply the additive {@link migrationPlan} (create the table, or add missing columns and indexes)
+   * and return it with `applied`, the statements that ran, in place of `statements`. A no-op (empty
+   * `applied`) when the table already has the model's columns and indexes.
    */
   async syncSchema() {
-    const { statements, diff, relaxedNotNull } = await this.migrationPlan();
+    const { statements, ...plan } = await this.migrationPlan();
     for (const stmt of statements) {
       await this.orm.raw(stmt);
     }
-    return { applied: statements, diff, relaxedNotNull };
+    return { applied: statements, ...plan };
   }
 
   /** Drop the table. Pass `{ ifExists: true }` to make it a no-op when absent. */
   async dropTable(options = {}) {
     const ifExists = options.ifExists ? 'IF EXISTS ' : '';
-    await this.orm.raw(`DROP TABLE ${ifExists}${quoteIdent(this.table)}`);
+    await this.orm.raw(`DROP TABLE ${ifExists}${this._tableSql()}`);
   }
 
+  /** Insert one row; a column left out gets its default. */
   insert(data) {
     return new InsertBuilder(this, data);
+  }
+
+  /** Insert an array of rows, all of them or none, and return them in order. */
+  insertMany(rows) {
+    return new InsertManyBuilder(this, rows);
+  }
+
+  /**
+   * Insert a row, or update the one that has the same key. `on` names the column(s) of the key, by
+   * default the model's primary key; it needs a primary key or unique constraint. `update` names the
+   * columns to overwrite, by default all others given; with `[]` a stored row is left as it is and the
+   * result is `null`.
+   */
+  upsert(data, { on, update } = {}) {
+    return new InsertBuilder(this, data, { on, update });
+  }
+
+  /** {@link upsert} for an array of rows with the same columns; returns the rows written. */
+  upsertMany(rows, { on, update } = {}) {
+    return new InsertManyBuilder(this, rows, { on, update });
   }
 
   update(data) {
@@ -979,10 +1350,11 @@ class Model {
   }
 }
 
-/** The ORM, bound to one NusaDB connection. */
+/** The ORM, on one NusaDB connection or on a pool of them. */
 class Orm {
-  constructor(conn) {
-    this.conn = conn;
+  constructor(source) {
+    this._source = source;
+    this.pool = isPool(source) ? source : null;
   }
 
   /** Open a connection and return an `Orm` for it. */
@@ -990,33 +1362,62 @@ class Orm {
     return new Orm(await connect(options));
   }
 
-  /** Define a model over a table. `columns` is an optional `{ name: type }` decode-fallback map. */
-  model(table, columns) {
-    return new Model(this, table, columns);
+  /**
+   * An `Orm` on a pool of connections, opened as they are needed: statements and transactions run at
+   * the same time, each on a connection of its own. Takes the connection options and `maxSize`.
+   */
+  static pool(options) {
+    return new Orm(new Pool(options));
+  }
+
+  /** The connection; of a pooled `Orm`, only its transactions have one. */
+  get conn() {
+    const scope = openScope(this._transaction, 'parent') || sourceScope(this._source);
+    if (!scope.conn) {
+      throw new Error('nusadb-orm: an Orm on a pool has no connection of its own; use raw() or transaction()');
+    }
+    return scope.conn;
   }
 
   /**
-   * Run a raw SQL statement (escape hatch); returns the driver result. While a transaction is open,
-   * a statement from outside it waits for its end, so that it does not become part of it.
+   * Define a model over a table. `columns` is an optional `{ name: type }` map, or `{ name: spec }` for
+   * {@link Model#createTable}. `options`: the `schema` of the table, `unique` (lists of columns) and
+   * `indexes` (`{ columns, unique, name }`).
    */
-  raw(sql, params) {
-    const { last } = this._scope();
-    const send = () => this.conn.query(sql, params);
+  model(table, columns, options) {
+    return new Model(this, table, columns, options);
+  }
+
+  /**
+   * Run a raw SQL statement (escape hatch); returns the driver result. While a transaction is open on
+   * the connection, a statement from outside it waits for its end, so that it does not become part of
+   * it; on a pool it takes another connection.
+   */
+  raw(text, params) {
+    const { conn, last } = this._scope();
+    if (!conn) {
+      return this.pool.withConnection((own) => own.query(text, params));
+    }
+    const send = () => conn.query(text, params);
     return last ? last.then(send) : send();
   }
 
   /**
    * Run `work` inside a transaction: `BEGIN`, then `COMMIT` on success or `ROLLBACK` if `work`
    * throws (the error is re-raised). `work` receives an `Orm` bound to the transaction; what it
-   * runs through this `Orm` and its models belongs to the transaction as well.
+   * runs through this `Orm` and its models belongs to the transaction as well. `options`:
+   * `isolation` (such as `'serializable'`) and `readOnly`.
    *
    * A transaction started inside `work` is a savepoint of it: it can fail on its own, and is undone
-   * with the outer one. A transaction started elsewhere meanwhile waits for this one to end, since
-   * both share one connection.
+   * with the outer one, whose `options` hold for it. A transaction started elsewhere meanwhile gets
+   * another connection of the pool, or waits for this one to end when there is only one connection.
    */
-  transaction(work) {
+  transaction(work, options) {
     const scope = this._scope();
-    const run = () => this._runTransaction(scope, work);
+    if (!scope.conn) {
+      return this.pool.withConnection((conn) => this._runTransaction(scope, conn, work, options));
+    }
+    const run = () => this._runTransaction(scope, scope.conn, work, options);
     const result = scope.last ? scope.last.then(run) : run();
     const settled = result.then(
       () => {},
@@ -1031,33 +1432,43 @@ class Orm {
     return result;
   }
 
-  /** The scope a statement belongs to: the innermost open transaction of this `Orm` or its caller. */
+  /**
+   * The scope a statement belongs to. That is the transaction this `Orm` is bound to, or the one the
+   * calling code runs in; of both, the inner one if one is inside the other, else this `Orm`'s own.
+   */
   _scope() {
-    let found = connectionScope(this.conn);
-    const consider = (scope) => {
-      if (scope && scope.conn === this.conn && scope.depth > found.depth) {
-        found = scope;
+    const bound = openScope(this._transaction, 'parent');
+    const own = bound && bound.depth > 0 ? bound : null;
+    let caller = openScope(callerScope.getStore(), 'outer');
+    while (caller) {
+      if (caller.source === this._source && (!own || isWithin(caller, own))) {
+        return caller;
       }
-    };
-    consider(openScope(this._transaction));
-    for (let s = openScope(callerScope.getStore()); s; s = openScope(s.outer)) {
-      consider(s);
+      caller = openScope(caller.outer, 'outer');
     }
-    return found;
+    return own || sourceScope(this._source);
   }
 
-  async _runTransaction(parent, work) {
+  async _runTransaction(parent, conn, work, options) {
     const nested = parent.depth > 0;
+    const begin = beginSql(options);
+    if (nested && begin !== 'BEGIN') {
+      throw new Error(
+        'nusadb-orm: isolation and readOnly are set by the outer transaction, not by one inside it'
+      );
+    }
     const savepoint = `orm_savepoint_${parent.depth}`;
     const scope = {
-      conn: this.conn,
+      source: this._source,
+      conn,
       depth: parent.depth + 1,
       finished: false,
       last: null,
-      outer: openScope(callerScope.getStore()),
+      parent,
+      outer: openScope(callerScope.getStore(), 'outer'),
     };
     const tx = Object.create(this, { _transaction: { value: scope } });
-    await this.conn.query(nested ? `SAVEPOINT ${savepoint}` : 'BEGIN');
+    await conn.query(nested ? `SAVEPOINT ${savepoint}` : begin);
     try {
       let result;
       try {
@@ -1073,14 +1484,14 @@ class Orm {
       // When a statement failed and `work` went on, the server refuses the RELEASE, and answers the
       // COMMIT with a rollback.
       const failed = nested
-        ? await this.conn.query(`RELEASE SAVEPOINT ${savepoint}`).then(
+        ? await conn.query(`RELEASE SAVEPOINT ${savepoint}`).then(
             () => false,
             (err) => {
               if (err.code === '25P02') return true;
               throw err;
             }
           )
-        : (await this.conn.query('COMMIT')).command === 'ROLLBACK';
+        : (await conn.query('COMMIT')).command === 'ROLLBACK';
       if (failed) {
         throw new Error('nusadb-orm: a statement of the transaction failed, so it was rolled back');
       }
@@ -1090,15 +1501,15 @@ class Orm {
         ? [`ROLLBACK TO SAVEPOINT ${savepoint}`, `RELEASE SAVEPOINT ${savepoint}`]
         : ['ROLLBACK'];
       for (const sql of undo) {
-        await this.conn.query(sql).catch(() => {});
+        await conn.query(sql).catch(() => {});
       }
       throw err;
     }
   }
 
-  /** Close the underlying connection. */
+  /** Close the connection, or the pool: its connections in use close when their work is done. */
   async close() {
-    await this.conn.close();
+    await this._source.close();
   }
 }
 
@@ -1206,4 +1617,4 @@ class Migrator {
   }
 }
 
-module.exports = { Orm, Model, Migrator, quoteIdent, quoteString };
+module.exports = { Orm, Model, Migrator, sql, quoteIdent, quoteString };

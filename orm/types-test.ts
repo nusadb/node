@@ -2,7 +2,7 @@
 // the TypeScript compiler available) to verify the declarations compile and infer as intended.
 // Each `const x: Expected = ...` line asserts the inferred type; a regression fails compilation.
 
-import { Orm, Migrator } from './index';
+import { Orm, Migrator, sql as raw } from './index';
 import type { Migration, MigrationStatus, SchemaDiff, MigrationPlan, SyncResult } from './index';
 
 interface User {
@@ -83,6 +83,44 @@ async function main(): Promise<void> {
   const reset: User[] = await User.update({ active: false }).all();
   void emptied;
   void reset;
+
+  const many: User[] = await User.insertMany([{ id: 2, name: 'bob' }, { id: 3 }]);
+  const upserted: User | null = await User.upsert({ id: 1, name: 'al' }, { on: 'id', update: ['name'] });
+  const upsertedMany: User[] = await User.upsertMany([{ id: 1, name: 'al' }]);
+  // @ts-expect-error: not a column of the row
+  await User.upsert({ id: 1 }, { on: 'nope' });
+  // @ts-expect-error: not a column of the row, nor a qualified one
+  await User.select().where({ nope: 1 }).all();
+  void many;
+  void upserted;
+  void upsertedMany;
+
+  // full column specs, schemas, qualified columns and joins with a model.
+  const Pet = orm.model(
+    'pet',
+    {
+      id: { type: 'int', primaryKey: true, identity: true },
+      owner_id: { type: 'int', references: { table: User, onDelete: 'cascade' }, index: true },
+      born: { type: 'timestamp', default: raw('now()') },
+      tags: { type: 'json', default: { a: 1 } },
+    },
+    { schema: 'app', unique: [['owner_id', 'born']], indexes: [{ columns: ['born'], unique: true }] }
+  );
+  const pets = await Pet.select()
+    .columns('pet.id', { owner: 'app_user.name' })
+    .join(User, '"pet"."owner_id" = "app_user"."id"')
+    .where({ 'app_user.id': { gt: 1 } })
+    .all();
+  const petIndexes: string[] = Pet.createIndexSql();
+  void pets;
+  void petIndexes;
+
+  // a pool, and transaction options.
+  const pooled: Orm = Orm.pool({ port: 5678, maxSize: 5 });
+  await pooled.transaction(async (tx) => tx.raw('SELECT 1'), { isolation: 'serializable', readOnly: true });
+  // @ts-expect-error: not an isolation level
+  await pooled.transaction(async () => 1, { isolation: 'chaos' });
+  await pooled.close();
 
   // DDL.
   await User.createTable({ ifNotExists: true });
