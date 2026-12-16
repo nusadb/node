@@ -997,6 +997,155 @@ const callOutside = (fn) => outside.runInAsyncScope(fn);
     await assert.rejects(Job.select().all(), /pool is closed/);
   });
 
+  await run('belongsToMany loads through a link table', async () => {
+    const Person = orm.model('person', { id: { type: 'int', primaryKey: true }, name: 'text' });
+    const Role = orm.model('role', { id: { type: 'int', primaryKey: true }, title: 'text' });
+    const Link = orm.model('person_role', { person_id: 'int', role_id: 'int' });
+    for (const model of [Person, Role, Link]) await model.createTable();
+    await Person.insertMany([{ id: 1, name: 'ann' }, { id: 2, name: 'ben' }, { id: 3, name: 'cy' }]);
+    await Role.insertMany([{ id: 10, title: 'admin' }, { id: 20, title: 'editor' }, { id: 30, title: 'unused' }]);
+    await Link.insertMany([
+      { person_id: 1, role_id: 10 },
+      { person_id: 1, role_id: 20 },
+      { person_id: 1, role_id: 20 }, // linked twice
+      { person_id: 2, role_id: 20 },
+      { person_id: 2, role_id: 99 }, // no such role
+      { person_id: 2, role_id: null },
+    ]);
+    Person.belongsToMany('roles', Role, { through: 'person_role', foreignKey: 'person_id', otherKey: 'role_id' });
+    Role.belongsToMany('people', Person, { through: Link, foreignKey: 'role_id', otherKey: 'person_id' });
+
+    const titles = (person) => person.roles.map((r) => r.title).sort();
+    const people = await Person.select().include('roles').orderBy('id').all();
+    assert.deepStrictEqual(people.map(titles), [['admin', 'editor'], ['editor'], []]);
+    const editor = await Role.select().where({ id: 20 }).first();
+    await Role.loadRelated(editor, 'people');
+    assert.deepStrictEqual(editor.people.map((p) => p.name).sort(), ['ann', 'ben']);
+    assert.throws(() => Person.belongsToMany('x', Role, { foreignKey: 'a', otherKey: 'b' }), /requires \{ through/);
+
+    // More keys than fit in one statement.
+    const owners = Array.from({ length: 10500 }, (_, i) => ({ id: i }));
+    await Person.loadRelated(owners, 'roles');
+    assert.deepStrictEqual([owners[1].roles.length, owners[2].roles.length, owners[10499].roles], [2, 1, []]);
+    for (const model of [Link, Role, Person]) await model.dropTable();
+  });
+
+  const pooledOrm = Orm.pool({ port: server.port, user: 'u', database: 'nusadb', maxSize: 3 });
+  const Task = pooledOrm.model('task', { id: { type: 'int', primaryKey: true }, state: 'text' });
+  await Task.createTable();
+  await Task.insertMany(Array.from({ length: 2500 }, (_, i) => ({ id: i, state: 'new' })));
+
+  await run('forUpdate and forShare lock rows', async () => {
+    const next = (lock) => Task.select().where({ id: { lt: 3 } }).orderBy('id').forUpdate(lock).first();
+    await assert.rejects(next(), /needs one/);
+    await pooledOrm.transaction(async () => {
+      assert.strictEqual((await next()).id, 0);
+      await callOutside(() =>
+        pooledOrm.transaction(async () => {
+          assert.strictEqual((await next({ skipLocked: true })).id, 1);
+          await assert.rejects(next({ noWait: true }), (err) => err.code === '55P03');
+        }).then(() => assert.fail('the failed lock must undo the transaction'), (err) => assert.match(err.message, /rolled back/))
+      );
+      await callOutside(() => assert.rejects(pooledOrm.transaction(() => next()), (err) => err.code === '40001'));
+    });
+    const shared = () => Task.select().where({ id: 5 }).forShare({ noWait: true }).all();
+    await pooledOrm.transaction(async () => {
+      await shared();
+      assert.strictEqual((await callOutside(() => pooledOrm.transaction(shared))).length, 1);
+    });
+    assert.throws(() => Task.select().forUpdate({ skipLocked: true, noWait: true }), /exclude each other/);
+    // What the server cannot lock is refused, not ignored.
+    const one = () => Task.select().where({ id: 1 });
+    await assert.rejects(pooledOrm.transaction(() => one().union(one().forUpdate()).all()), (err) => err.code === '0A000');
+  });
+
+  await run('stream reads in batches', async () => {
+    const ids = [];
+    for await (const row of Task.select().orderBy('id').stream({ batchSize: 100 })) {
+      // On a pool the loop may run statements of its own.
+      if (row.id === 150) await Task.update({ state: 'seen' }).where({ id: row.id });
+      ids.push(row.id);
+    }
+    assert.deepStrictEqual(ids, Array.from({ length: 2500 }, (_, i) => i));
+    const [row] = await Task.select().where({ id: 1 }).all();
+    for await (const streamed of Task.select().where({ id: 1 }).stream()) assert.deepStrictEqual({ ...streamed }, row);
+
+    // Leaving early, or failing, gives the connection back.
+    for (let i = 0; i < 5; i += 1) {
+      for await (const { id } of Task.select().orderBy('id').stream({ batchSize: 10 })) if (id === 15) break;
+      await assert.rejects(async () => {
+        for await (const r of Task.select().columns('nope').stream()) assert.fail(r);
+      }, (err) => err.code === '42703');
+    }
+    assert.strictEqual(await Task.select().count(), 2500);
+
+    // In a transaction it sees that transaction, and one left unread does not block its end.
+    await pooledOrm.transaction(async () => {
+      await Task.insert({ id: 9000, state: 'mine' });
+      const rows = Task.select().orderBy('id', 'desc').stream({ batchSize: 10 });
+      assert.strictEqual((await rows.next()).value.id, 9000);
+      await assert.rejects(Task.select().count(), /read the stream to its end/);
+    });
+    assert.strictEqual((await Task.delete().where({ id: 9000 })).length, 1);
+
+    const read = async (query) => {
+      for await (const r of query.stream()) void r;
+    };
+    Task.hasMany('none', Task, { foreignKey: 'id' });
+    await assert.rejects(read(Task.select().include('none')), /does not load relations/);
+    await assert.rejects(read(Task.select().options({ timeout: 5 })), /no timeout/);
+  });
+
+  await run('a timeout or a signal cancels on the server', async () => {
+    const slow = () => Task.select().crossJoin('task2').crossJoin('task3');
+    await pooledOrm.raw('CREATE TABLE task2 (b INT)');
+    await pooledOrm.raw('CREATE TABLE task3 (c INT)');
+    await pooledOrm.raw('INSERT INTO task2 SELECT id FROM task');
+    await pooledOrm.raw('INSERT INTO task3 SELECT id FROM task');
+    const aborted = (err) => err.name === 'AbortError';
+    const abortSoon = () => {
+      const controller = new AbortController();
+      setTimeout(() => controller.abort(), 50);
+      return controller.signal;
+    };
+    await assert.rejects(slow().options({ timeout: 50 }).count(), (err) => err.code === 'ETIMEDOUT');
+    await assert.rejects(slow().options({ signal: abortSoon() }).count(), aborted);
+    const sql = 'SELECT count(*) FROM task CROSS JOIN task2 CROSS JOIN task3';
+    await assert.rejects(pooledOrm.raw(sql, [], { signal: abortSoon() }), aborted);
+
+    const done = AbortSignal.abort ? AbortSignal.abort() : abortSoon();
+    await pause(80);
+    const limited = [
+      () => Task.insert({ id: 8000 }).options({ signal: done }),
+      () => Task.insertMany([{ id: 8000 }]).options({ signal: done }),
+      () => Task.upsert({ id: 1, state: 'no' }).options({ signal: done }),
+      () => Task.update({ state: 'no' }).all().options({ signal: done }),
+      () => Task.delete().all().options({ signal: done }),
+      () => Task.select().options({ signal: done }).all(),
+    ];
+    for (const statement of limited) await assert.rejects(async () => statement(), aborted);
+    assert.strictEqual(await Task.select().where({ state: { ne: 'no' } }).count(), 2500);
+
+    // A stream stops while the server computes, and between two rows.
+    await assert.rejects(async () => {
+      for await (const r of Task.select().columns('id').crossJoin('task2').crossJoin('task3').orderBy('id').options({ signal: abortSoon() }).stream()) void r;
+    }, aborted);
+    const controller = new AbortController();
+    let read = 0;
+    await assert.rejects(async () => {
+      for await (const r of Task.select().options({ signal: controller.signal }).stream({ batchSize: 10 })) {
+        read += r ? 1 : 0;
+        if (read === 5) controller.abort();
+      }
+    }, aborted);
+    assert.strictEqual(read, 5);
+    // Every connection still works.
+    const counts = await Promise.all(Array.from({ length: 9 }, () => Task.select().count()));
+    assert.deepStrictEqual(new Set(counts), new Set([2500]));
+    for (const table of ['task2', 'task3', 'task']) await pooledOrm.model(table).dropTable();
+  });
+  await pooledOrm.close();
+
   await orm.close();
   server.stop();
 

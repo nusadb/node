@@ -115,6 +115,23 @@ async function main(): Promise<void> {
   void pets;
   void petIndexes;
 
+  // many to many, row locks, limits and streaming.
+  User.belongsToMany('teams', Pet, { through: 'membership', foreignKey: 'user_id', otherKey: 'team_id' });
+  const signal = new AbortController().signal;
+  const locked: User | null = await User.select().where({ id: 1 }).forUpdate({ skipLocked: true }).first();
+  const limited: User[] = await User.select().options({ timeout: 100, signal }).all();
+  const limitedMany: User[] = await User.insertMany([{ id: 1 }]).options({ signal });
+  const limitedUpdate: User[] = await User.update({ name: 'a' }).where({ id: 1 }).options({ timeout: 5 });
+  for await (const user of User.select().stream({ batchSize: 10 })) {
+    const name: string = user.name;
+    void name;
+  }
+  await orm.raw('SELECT 1', [], { signal });
+  void locked;
+  void limited;
+  void limitedMany;
+  void limitedUpdate;
+
   // a pool, and transaction options.
   const pooled: Orm = Orm.pool({ port: 5678, maxSize: 5 });
   await pooled.transaction(async (tx) => tx.raw('SELECT 1'), { isolation: 'serializable', readOnly: true });
