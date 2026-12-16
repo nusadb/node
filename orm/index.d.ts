@@ -137,6 +137,35 @@ export interface RelationOptions {
   localKey?: string;
 }
 
+/** Options of `belongsToMany`. */
+export interface ThroughOptions {
+  /** The table that links the two, as a name or a model. */
+  through: string | Model<any>;
+  /** Its column that references this model's `localKey`. */
+  foreignKey: string;
+  /** Its column that references the target's `targetKey`. */
+  otherKey: string;
+  /** `'id'` by default. */
+  localKey?: string;
+  /** `'id'` by default. */
+  targetKey?: string;
+}
+
+/** What happens to a row that another transaction has locked; by default the query fails with `40001`. */
+export interface LockOptions {
+  /** Leave the row out. */
+  skipLocked?: boolean;
+  /** Fail with the code `55P03` instead. */
+  noWait?: boolean;
+}
+
+/** Limits of a statement, past which it is cancelled on the server and rejects. */
+export interface StatementOptions {
+  /** Milliseconds the statement may run. */
+  timeout?: number;
+  signal?: AbortSignal;
+}
+
 /** A schema diff between a model and the live table (`Model.diffSchema`). */
 export interface SchemaDiff {
   /** Whether the table currently exists. */
@@ -220,6 +249,14 @@ export declare class SelectBuilder<T = Row> {
   offset(n: number): this;
   /** Eager-load declared relations onto each row (varargs or an array of relation names). */
   include(...names: Array<string | string[]>): this;
+  /** Lock the selected rows until the transaction ends; only inside a transaction. */
+  forUpdate(options?: LockOptions): this;
+  /** Like `forUpdate()`, but others may lock the rows with `forShare()` too. */
+  forShare(options?: LockOptions): this;
+  /** Limit each statement of this query by a timeout or an AbortSignal. */
+  options(options: StatementOptions): this;
+  /** Iterate over the rows, fetching `batchSize` (1000 by default) at a time. The connection runs nothing else until the loop ends. */
+  stream(options?: { batchSize?: number }): AsyncGenerator<T, void, undefined>;
   all(): Promise<T[]>;
   first(): Promise<T | null>;
   /** The number of rows of this query, without its `limit`/`offset`. */
@@ -238,7 +275,15 @@ export declare class SelectBuilder<T = Row> {
 }
 
 /** Insert builder; awaiting it runs the statement and resolves to the inserted row (or `null`). */
-export interface InsertBuilder<T = Row> extends Promise<T | null> {}
+export interface InsertBuilder<T = Row> extends Promise<T | null> {
+  /** Limit the statement by a timeout or an AbortSignal. */
+  options(options: StatementOptions): this;
+}
+
+/** The same for an array of rows, resolving to the rows written; the limits hold for each statement. */
+export interface InsertManyBuilder<T = Row> extends Promise<T[]> {
+  options(options: StatementOptions): this;
+}
 
 /**
  * Update builder; set `where()` then await to run, resolving to the updated rows. Without a condition
@@ -248,6 +293,8 @@ export interface UpdateBuilder<T = Row> extends Promise<T[]> {
   where(eq: WhereClause<T>): this;
   /** Allow the statement to run without a condition, on every row of the table. */
   all(): this;
+  /** Limit the statement by a timeout or an AbortSignal. */
+  options(options: StatementOptions): this;
 }
 
 /**
@@ -258,6 +305,8 @@ export interface DeleteBuilder<T = Row> extends Promise<T[]> {
   where(eq: WhereClause<T>): this;
   /** Allow the statement to run without a condition, on every row of the table. */
   all(): this;
+  /** Limit the statement by a timeout or an AbortSignal. */
+  options(options: StatementOptions): this;
 }
 
 /** A table mapping. Parameterize with the row shape: `orm.model<User>('app_user')`. */
@@ -269,11 +318,11 @@ export declare class Model<T = Row> {
   /** Insert one row; a column left out gets its default. */
   insert(data: Partial<T> | Record<string, Param>): InsertBuilder<T>;
   /** Insert an array of rows, all of them or none, and return them in order. */
-  insertMany(rows: ReadonlyArray<Partial<T> | Record<string, Param>>): Promise<T[]>;
+  insertMany(rows: ReadonlyArray<Partial<T> | Record<string, Param>>): InsertManyBuilder<T>;
   /** Insert a row, or update the stored one with the same key; `null` when that is left as it is. */
   upsert(data: Partial<T> | Record<string, Param>, options?: UpsertOptions<T>): InsertBuilder<T>;
   /** The same for an array of rows with the same columns; resolves to the rows written. */
-  upsertMany(rows: ReadonlyArray<Partial<T> | Record<string, Param>>, options?: UpsertOptions<T>): Promise<T[]>;
+  upsertMany(rows: ReadonlyArray<Partial<T> | Record<string, Param>>, options?: UpsertOptions<T>): InsertManyBuilder<T>;
   update(data: Partial<T> | Record<string, Param>): UpdateBuilder<T>;
   delete(): DeleteBuilder<T>;
   /** The `CREATE TABLE` SQL for this model's columns. */
@@ -295,6 +344,8 @@ export declare class Model<T = Row> {
   hasMany(name: string, target: Model<any>, opts: RelationOptions): this;
   /** Like `hasMany` but the value is a single row or `null`. */
   hasOne(name: string, target: Model<any>, opts: RelationOptions): this;
+  /** Many rows of this model go with many of `target`, linked by the table `through`; value is an array. */
+  belongsToMany(name: string, target: Model<any>, opts: ThroughOptions): this;
   /** Lazily load a declared relation onto already-fetched row(s), in place; returns the same row(s). */
   loadRelated<R extends T | T[]>(rowsOrRow: R, name: string): Promise<R>;
 }
@@ -311,7 +362,7 @@ export declare class Orm {
   static pool(options?: PoolOptions): Orm;
   model<T = Row>(table: string, columns?: Columns, options?: ModelOptions): Model<T>;
   /** Run a raw SQL statement (escape hatch); returns the underlying driver result. */
-  raw(sql: string, params?: Param[]): Promise<QueryResult>;
+  raw(sql: string, params?: Param[], options?: StatementOptions): Promise<QueryResult>;
   /**
    * Run `work` in a transaction: COMMIT on success, ROLLBACK if it throws. Inside another transaction
    * it is a savepoint of that one, which sets the options. Without a pool, it waits while an unrelated

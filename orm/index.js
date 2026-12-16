@@ -23,7 +23,16 @@ function sourceScope(source) {
   let scope = sourceScopes.get(source);
   if (!scope) {
     const conn = isPool(source) ? null : source;
-    scope = { source, conn, depth: 0, finished: false, last: null, parent: null, outer: null };
+    scope = {
+      source,
+      conn,
+      depth: 0,
+      finished: false,
+      last: null,
+      streams: new Set(),
+      parent: null,
+      outer: null,
+    };
     sourceScopes.set(source, scope);
   }
   return scope;
@@ -68,6 +77,10 @@ function beginSql({ isolation, readOnly } = {}) {
   }
   return begin;
 }
+
+// Parameters sent in one statement. The protocol allows 65535; smaller statements take less memory
+// at a time and are not slower per row.
+const MAX_PARAMS = 10000;
 
 /** Quote an SQL identifier (double-quote, doubling any embedded quote). */
 function quoteIdent(name) {
@@ -465,13 +478,17 @@ function distinctKeys(rows, key) {
  * produce a cartesian result needing parent de-duplication. The `IN` form needs only the key column
  * names, reuses the existing typed-decoding select path, and avoids that whole bug class.
  */
-async function attachRelation(model, rel, name, rows) {
+async function attachRelation(rel, name, rows, options) {
   const target = rel.target;
+  if (rel.kind === 'belongsToMany') {
+    await attachThrough(rel, name, rows, options);
+    return rows;
+  }
   if (rel.kind === 'belongsTo') {
     const ids = distinctKeys(rows, rel.foreignKey);
     const byKey = new Map();
     if (ids.length) {
-      const targets = await target.select().where({ [rel.localKey]: { in: ids } }).all();
+      const targets = await selectByKeys(target, rel.localKey, ids, options);
       for (const t of targets) {
         byKey.set(keyStr(t[rel.localKey]), t);
       }
@@ -485,7 +502,7 @@ async function attachRelation(model, rel, name, rows) {
     const ids = distinctKeys(rows, rel.localKey);
     const groups = new Map();
     if (ids.length) {
-      const targets = await target.select().where({ [rel.foreignKey]: { in: ids } }).all();
+      const targets = await selectByKeys(target, rel.foreignKey, ids, options);
       for (const t of targets) {
         const k = keyStr(t[rel.foreignKey]);
         const group = groups.get(k);
@@ -502,6 +519,43 @@ async function attachRelation(model, rel, name, rows) {
     }
   }
   return rows;
+}
+
+/** The rows of `model` whose `column` is one of `keys`, in as few statements as possible. */
+async function selectByKeys(model, column, keys, options) {
+  const rows = [];
+  for (let i = 0; i < keys.length; i += MAX_PARAMS) {
+    const part = keys.slice(i, i + MAX_PARAMS);
+    const found = await model.select().where({ [column]: { in: part } }).options(options).all();
+    for (const row of found) {
+      rows.push(row);
+    }
+  }
+  return rows;
+}
+
+/** {@link attachRelation} for `belongsToMany`: one query for the links, one for their targets. */
+async function attachThrough(rel, name, rows, options) {
+  const links = await selectByKeys(rel.through, rel.foreignKey, distinctKeys(rows, rel.localKey), options);
+  const targets = await selectByKeys(rel.target, rel.targetKey, distinctKeys(links, rel.otherKey), options);
+  const byKey = new Map(targets.map((target) => [keyStr(target[rel.targetKey]), target]));
+  const groups = new Map();
+  for (const link of links) {
+    const target = byKey.get(keyStr(link[rel.otherKey]));
+    if (target) {
+      const key = keyStr(link[rel.foreignKey]);
+      // A set, as a link table without a unique key may hold a link twice.
+      groups.set(key, (groups.get(key) || new Set()).add(target));
+    }
+  }
+  for (const row of rows) {
+    row[name] = [...(groups.get(keyStr(row[rel.localKey])) || [])];
+  }
+}
+
+/** The limits of a statement, as the driver takes them. */
+function statementOptions({ timeout, signal } = {}) {
+  return { timeout, signal };
 }
 
 /** Reads. `all()` returns every matching row; `first()` returns one (or `null`). */
@@ -521,6 +575,8 @@ class SelectBuilder {
     this._having = [];
     this._setOps = [];
     this._include = [];
+    this._lock = '';
+    this._options = {};
   }
 
   /** Keep the rows matching this condition map; a further call narrows the result (`AND`). */
@@ -660,6 +716,38 @@ class SelectBuilder {
     return this;
   }
 
+  /**
+   * Lock the selected rows until the transaction ends (`FOR UPDATE`), so that no other transaction
+   * changes or locks them. It does not wait: a row another transaction has locked fails the query with
+   * the code `40001`, or `55P03` with `noWait`; `skipLocked` leaves such rows out. Only in a
+   * transaction, and on a query of one table without grouping or set operations.
+   */
+  forUpdate(options) {
+    return this._lockRows('UPDATE', options);
+  }
+
+  /** Like {@link forUpdate}, but other transactions may lock the rows with `forShare()` too. */
+  forShare(options) {
+    return this._lockRows('SHARE', options);
+  }
+
+  _lockRows(strength, { skipLocked = false, noWait = false } = {}) {
+    if (skipLocked && noWait) {
+      throw new Error('nusadb-orm: skipLocked and noWait exclude each other');
+    }
+    this._lock = ` FOR ${strength}${skipLocked ? ' SKIP LOCKED' : ''}${noWait ? ' NOWAIT' : ''}`;
+    return this;
+  }
+
+  /**
+   * Limit the statements of this query: `timeout` in milliseconds for each, and an AbortSignal as
+   * `signal`. Past a limit the statement is cancelled on the server and the query rejects.
+   */
+  options(options) {
+    this._options = statementOptions(options);
+    return this;
+  }
+
   /** Group rows by these columns (`GROUP BY`); pair with `.selectRaw()` to project the aggregates. */
   groupBy(...cols) {
     this._groupBy = cols.flat();
@@ -754,13 +842,17 @@ class SelectBuilder {
     let sql = this._buildCore(params);
     for (const [op, other] of this._setOps) {
       const ownClauses =
-        other._setOps.length || other._order.length || other._limit != null || other._offset != null;
+        other._setOps.length ||
+        other._order.length ||
+        other._limit != null ||
+        other._offset != null ||
+        other._lock;
       sql += ` ${op} ${ownClauses ? `(${other._buildQuery(params)})` : other._buildCore(params)}`;
     }
     return sql;
   }
 
-  /** The whole query: {@link _buildCombined} with `ORDER BY` / `LIMIT` / `OFFSET`. */
+  /** The whole query: {@link _buildCombined} with `ORDER BY` / `LIMIT` / `OFFSET` / `FOR UPDATE`. */
   _buildQuery(params) {
     let sql = this._buildCombined(params);
     if (this._order.length) {
@@ -774,23 +866,49 @@ class SelectBuilder {
     if (this._offset != null) {
       sql += ` OFFSET ${Number(this._offset)}`;
     }
-    return sql;
+    return sql + this._lock;
+  }
+
+  /** Refuse a query that would not do what it says. */
+  _check() {
+    this._checkProjection();
+    if (this._lock && this.model.orm._scope().depth === 0) {
+      throw new Error('nusadb-orm: a row lock ends with its transaction, so it needs one; use transaction()');
+    }
   }
 
   async all() {
-    this._checkProjection();
+    this._check();
     const params = [];
     const sql = this._buildQuery(params);
-    const res = await this.model.orm.raw(sql, params);
+    const res = await this.model.orm.raw(sql, params, this._options);
     const objs = rowsToObjects(res, this.model);
     for (const name of this._include) {
       const rel = this.model.relations[name];
       if (!rel) {
         throw new Error(`unknown relation '${name}' on model '${this.model.table}'`);
       }
-      await attachRelation(this.model, rel, name, objs);
+      await attachRelation(rel, name, objs, this._options);
     }
     return objs;
+  }
+
+  /**
+   * Iterate over the rows without holding them all in memory: `for await (const row of query.stream())`.
+   * `batchSize` rows (1000 by default) are fetched at a time. The connection runs nothing else until
+   * the loop ends, so outside of a transaction use an `Orm` on a pool, where the stream has its own.
+   */
+  async *stream({ batchSize } = {}) {
+    this._check();
+    if (this._include.length) {
+      throw new Error('nusadb-orm: stream() does not load relations; use loadRelated() on batches of rows');
+    }
+    if (this._options.timeout) {
+      throw new Error('nusadb-orm: a stream has no timeout; use a signal');
+    }
+    const params = [];
+    const sql = this._buildQuery(params);
+    yield* this.model.orm._stream(sql, params, batchSize, this._options.signal);
   }
 
   async first() {
@@ -821,7 +939,7 @@ class SelectBuilder {
       from = this._fromAndWhere(params);
     }
     const sql = `SELECT ${fn}(${argument})${from}`;
-    const res = await this.model.orm.raw(sql, params);
+    const res = await this.model.orm.raw(sql, params, this._options);
     if (!res.rows.length) {
       return { cell: null, type: null };
     }
@@ -864,6 +982,12 @@ class SelectBuilder {
 
 /** Base for the write builders: awaitable (thenable) so `await Model.insert(...)` runs the query. */
 class Writable {
+  /** Limit each statement: `timeout` in milliseconds, and an AbortSignal as `signal`. */
+  options(options) {
+    this._options = statementOptions(options);
+    return this;
+  }
+
   then(onFulfilled, onRejected) {
     return this._run().then(onFulfilled, onRejected);
   }
@@ -905,10 +1029,6 @@ class FilteredWrite extends Writable {
   }
 }
 
-// Parameters sent in one statement. The protocol allows 65535; smaller statements take less memory
-// at a time and are not slower per row.
-const MAX_INSERT_PARAMS = 10000;
-
 /** Inserts `rows` in as few statements as possible, all of them or none. */
 class InsertManyBuilder extends Writable {
   constructor(model, rows, conflict = null) {
@@ -925,7 +1045,7 @@ class InsertManyBuilder extends Writable {
     const columns = [...new Set(this.rows.flatMap((row) => Object.keys(row)))];
     const onConflict = this.conflict && this.rows.length ? this._onConflict(columns) : '';
     // A row without any column takes a statement of its own (`DEFAULT VALUES`).
-    const size = columns.length ? Math.max(1, Math.floor(MAX_INSERT_PARAMS / columns.length)) : 1;
+    const size = columns.length ? Math.max(1, Math.floor(MAX_PARAMS / columns.length)) : 1;
     const chunks = [];
     for (let i = 0; i < this.rows.length; i += size) {
       chunks.push(this.rows.slice(i, i + size));
@@ -935,7 +1055,7 @@ class InsertManyBuilder extends Writable {
       for (const chunk of chunks) {
         const params = [];
         const statement = this._statement(chunk, columns, params);
-        const res = await orm.raw(`${statement}${onConflict} RETURNING *`, params);
+        const res = await orm.raw(`${statement}${onConflict} RETURNING *`, params, this._options);
         for (const row of rowsToObjects(res, this.model)) {
           inserted.push(row);
         }
@@ -1020,7 +1140,7 @@ class UpdateBuilder extends FilteredWrite {
     let sql = `UPDATE ${this.model._tableSql()} SET ${sets.join(', ')}`;
     sql += this._buildFilter(params);
     sql += ' RETURNING *';
-    const res = await this.model.orm.raw(sql, params);
+    const res = await this.model.orm.raw(sql, params, this._options);
     return rowsToObjects(res, this.model);
   }
 }
@@ -1031,7 +1151,7 @@ class DeleteBuilder extends FilteredWrite {
     let sql = `DELETE FROM ${this.model._tableSql()}`;
     sql += this._buildFilter(params);
     sql += ' RETURNING *';
-    const res = await this.model.orm.raw(sql, params);
+    const res = await this.model.orm.raw(sql, params, this._options);
     return rowsToObjects(res, this.model);
   }
 }
@@ -1149,6 +1269,27 @@ class Model {
   }
 
   /**
+   * Declare a `belongsToMany` relation: many rows of this model go with many of `target`, linked by the
+   * table `through` (a name or a model). Its `foreignKey` references this model's `localKey`, and its
+   * `otherKey` the target's `targetKey` (both default to `'id'`). The loaded value is an array.
+   */
+  belongsToMany(name, target, opts = {}) {
+    if (!opts.through || !opts.foreignKey || !opts.otherKey) {
+      throw new Error(`belongsToMany('${name}') requires { through, foreignKey, otherKey }`);
+    }
+    this.relations[name] = {
+      kind: 'belongsToMany',
+      target,
+      through: opts.through instanceof Model ? opts.through : new Model(this.orm, opts.through),
+      foreignKey: opts.foreignKey,
+      otherKey: opts.otherKey,
+      localKey: opts.localKey || 'id',
+      targetKey: opts.targetKey || 'id',
+    };
+    return this;
+  }
+
+  /**
    * Lazily load a declared relation onto already-fetched row(s), in place (NORM-v3, R43-B.01).
    * Accepts a single row or an array; one batched query covers them all (N+1-free). Returns the
    * same row(s) for convenience.
@@ -1159,7 +1300,7 @@ class Model {
       throw new Error(`unknown relation '${name}' on model '${this.table}'`);
     }
     const rows = Array.isArray(rowsOrRow) ? rowsOrRow : [rowsOrRow];
-    await attachRelation(this, rel, name, rows);
+    await attachRelation(rel, name, rows);
     return rowsOrRow;
   }
 
@@ -1391,15 +1532,67 @@ class Orm {
   /**
    * Run a raw SQL statement (escape hatch); returns the driver result. While a transaction is open on
    * the connection, a statement from outside it waits for its end, so that it does not become part of
-   * it; on a pool it takes another connection.
+   * it; on a pool it takes another connection. `options` are those of the driver's `query()`, such as
+   * `timeout` (milliseconds) and `signal` (an AbortSignal).
    */
-  raw(text, params) {
+  raw(text, params, options) {
     const { conn, last } = this._scope();
     if (!conn) {
-      return this.pool.withConnection((own) => own.query(text, params));
+      return this.pool.withConnection((own) => own.query(text, params, options));
     }
-    const send = () => conn.query(text, params);
+    const send = () => conn.query(text, params, options);
     return last ? last.then(send) : send();
+  }
+
+  /** The rows of a query as objects, read in batches; see {@link SelectBuilder#stream}. */
+  async *_stream(text, params, batchSize, signal) {
+    const scope = this._scope();
+    const conn = scope.conn || (await this.pool.acquire());
+    let rows;
+    let cancelling;
+    const cancel = () => {
+      cancelling = conn.cancel().catch(() => {});
+    };
+    const checkSignal = () => {
+      if (signal && signal.aborted) {
+        // Node 16 does not give a reason.
+        throw signal.reason === undefined
+          ? Object.assign(new Error('nusadb-orm: the stream was aborted'), {
+              name: 'AbortError',
+              code: 'ABORT_ERR',
+            })
+          : signal.reason;
+      }
+    };
+    try {
+      if (scope.last) {
+        await scope.last;
+      }
+      checkSignal();
+      rows = conn.stream(text, params, { batchSize, rowMode: 'object' });
+      scope.streams.add(rows);
+      if (signal) {
+        signal.addEventListener('abort', cancel);
+      }
+      for await (const row of rows) {
+        checkSignal();
+        yield row;
+        checkSignal();
+      }
+    } catch (err) {
+      checkSignal(); // rather than the server's answer to the cancel
+      throw err;
+    } finally {
+      if (signal) {
+        signal.removeEventListener('abort', cancel);
+      }
+      scope.streams.delete(rows);
+      // A cancel still under way could hit the next statement of the connection.
+      await cancelling;
+      if (!scope.conn) {
+        this.pool.release(conn);
+      }
+    }
   }
 
   /**
@@ -1464,6 +1657,7 @@ class Orm {
       depth: parent.depth + 1,
       finished: false,
       last: null,
+      streams: new Set(),
       parent,
       outer: openScope(callerScope.getStore(), 'outer'),
     };
@@ -1478,6 +1672,10 @@ class Orm {
         // `work` may have given up on a nested transaction that still runs: let it end in here.
         while (scope.last) {
           await scope.last;
+        }
+        // A stream that was not read to its end would keep the connection from ending the transaction.
+        for (const rows of scope.streams) {
+          await rows.return();
         }
         scope.finished = true;
       }

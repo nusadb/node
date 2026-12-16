@@ -127,11 +127,51 @@ run it again then.
 - Statements sent through `orm.conn` directly are not part of this, and neither is a `BEGIN` of your
   own; use `orm.transaction()`.
 
+### Row locks
+
+```js
+await orm.transaction(async (tx) => {
+  // Take the next job that no other worker has taken.
+  const job = await Job.select().where({ state: 'new' }).orderBy('id').forUpdate({ skipLocked: true }).first();
+  if (job) await Job.update({ state: 'running' }).where({ id: job.id });
+});
+```
+
+`forUpdate()` and `forShare()` lock the selected rows until the transaction ends, so they need one. They do
+not wait: when another transaction has locked a row, the query fails with the code `40001` and the
+transaction has to be run again. `{ noWait: true }` gives the code `55P03` instead, and
+`{ skipLocked: true }` leaves the row out. They work on a query of one table, without a join, grouping
+or set operation.
+
+### Large results
+
+```js
+for await (const row of Account.select().orderBy('id').stream({ batchSize: 500 })) {
+  // rows are fetched 500 at a time
+}
+```
+
+The connection of a stream runs nothing else until the loop ends; a statement sent to it meanwhile is
+refused. With a pool, a stream outside a transaction has a connection of its own, and the loop may run
+other statements. `stream()` does not load relations.
+
+### Timeouts and cancelling
+
+```js
+await Account.select().options({ timeout: 2000 }).all();            // rejects with the code ETIMEDOUT
+await Account.update({ active: false }).where({ id: 1 }).options({ signal });
+await orm.raw(sql, params, { timeout: 2000, signal });
+```
+
+Past the limit, or when the `AbortSignal` is aborted, the statement is cancelled on the server. The
+timeout counts for each statement from when it starts, not while it waits for a connection. A stream
+takes a signal, but no timeout.
+
 ## Relations
 
-Declare `belongsTo` / `hasMany` / `hasOne` on a model, then load related rows eagerly with
+Declare `belongsTo` / `hasMany` / `hasOne` / `belongsToMany` on a model, then load related rows eagerly with
 `.include(...)` or lazily with `model.loadRelated(rows, name)`. Either way each relation is fetched
-with **one batched query** (`WHERE key IN (...)`), so loading is N+1-free regardless of how many
+with **one batched query** (`WHERE key IN (...)`; two for `belongsToMany`), so loading is N+1-free regardless of how many
 parent rows you have.
 
 ```js
@@ -141,6 +181,9 @@ const Order = orm.model('app_order', { id: 'int', user_id: 'int', total: 'int' }
 User.hasMany('orders', Order, { foreignKey: 'user_id' });   // localKey defaults to 'id'
 User.hasOne('profile', Profile, { foreignKey: 'user_id' });
 Order.belongsTo('user', User, { foreignKey: 'user_id' });
+
+// Many to many, through a table (or model) that links the two: user_role (user_id, role_id).
+User.belongsToMany('roles', Role, { through: 'user_role', foreignKey: 'user_id', otherKey: 'role_id' });
 
 // Eager: orders/profile nested onto each user.
 const users = await User.select().include('orders', 'profile').orderBy('id').all();
@@ -156,7 +199,7 @@ const bob = await User.select().where({ id: 2 }).first();
 await User.loadRelated(bob, 'orders');   // bob.orders now populated
 ```
 
-A `hasMany` value is an array; `hasOne` / `belongsTo` is a single row or `null`. Relations are
+A `hasMany` or `belongsToMany` value is an array; `hasOne` / `belongsTo` is a single row or `null`. Relations are
 loaded with separate batched queries rather than a `JOIN`, which avoids duplicate-column collisions
 (`SELECT *` across tables) and cartesian blow-up from multiple `hasMany` includes.
 
@@ -288,7 +331,9 @@ and `$or`/`$and` groups, `columns`/`selectRaw`, `distinct`, `join`/`leftJoin`/`r
 `except`, `all`, `first`, `count`, `sum`/`avg`/`min`/`max`), `insert()`, `insertMany()`, `upsert()`,
 `upsertMany()`, `update()` and
 `delete()` with `where()` or `all()`, `createTable()` /
-`dropTable()`, `transaction()`, `raw()`, relations (`belongsTo`/`hasMany`/`hasOne` with eager
+`dropTable()`, `transaction()`, `raw()`, row locks
+(`forUpdate`/`forShare`), `stream()`, timeouts and cancelling (`options()`), relations
+(`belongsTo`/`hasMany`/`hasOne`/`belongsToMany` with eager
 `.include()` / lazy `loadRelated()`), `Migrator` (versioned `migrate`/`rollback`/`status`), schema
 auto-diff (`diffSchema`/`migrationPlan`/`syncSchema`), a connection pool (`Orm.pool()`), and generic
 TypeScript declarations.
@@ -329,7 +374,7 @@ node drivers/node/orm/test.js
 `test.js` boots a real `nusadb-server` and exercises insert, typed select/first, an ordered select
 with limit, update, delete, a committed + rolled-back transaction, where-operators/count/DDL,
 relations (eager `include` + lazy `loadRelated` for `belongsTo`/`hasMany`/`hasOne`), bulk inserts and upserts,
-schemas, isolation levels, a connection pool, migrations
+schemas, isolation levels, a connection pool, row locks, streaming, cancelling, migrations
 (`migrate`/`rollback`/idempotent/`status`), and schema auto-diff (`diffSchema`/`syncSchema`).
 
 ## License
