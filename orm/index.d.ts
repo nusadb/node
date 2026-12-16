@@ -151,11 +151,11 @@ export interface ThroughOptions {
   targetKey?: string;
 }
 
-/** What happens to a row that another transaction has locked; by default it soon fails with `40001`. */
+/** What happens to a row that another transaction has locked; by default the query fails with `40001`. */
 export interface LockOptions {
   /** Leave the row out. */
   skipLocked?: boolean;
-  /** Fail at once with the code `55P03`. */
+  /** Fail with the code `55P03` instead. */
   noWait?: boolean;
 }
 

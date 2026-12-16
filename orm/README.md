@@ -137,10 +137,11 @@ await orm.transaction(async (tx) => {
 });
 ```
 
-`forUpdate()` and `forShare()` lock the selected rows until the transaction ends, so they need one. When
-another transaction has locked a row, the query soon fails with the code `40001` and the transaction has
-to be run again; `{ noWait: true }` fails at once with `55P03`, and `{ skipLocked: true }` leaves the row
-out. They work on a query of one table, without a join, grouping or set operation.
+`forUpdate()` and `forShare()` lock the selected rows until the transaction ends, so they need one. They do
+not wait: when another transaction has locked a row, the query fails with the code `40001` and the
+transaction has to be run again. `{ noWait: true }` gives the code `55P03` instead, and
+`{ skipLocked: true }` leaves the row out. They work on a query of one table, without a join, grouping
+or set operation.
 
 ### Large results
 

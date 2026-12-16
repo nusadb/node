@@ -718,8 +718,8 @@ class SelectBuilder {
 
   /**
    * Lock the selected rows until the transaction ends (`FOR UPDATE`), so that no other transaction
-   * changes or locks them. `skipLocked` leaves out rows another transaction has locked, and `noWait`
-   * fails at once with the code `55P03`; without either, a locked row soon fails with `40001`. Only in a
+   * changes or locks them. It does not wait: a row another transaction has locked fails the query with
+   * the code `40001`, or `55P03` with `noWait`; `skipLocked` leaves such rows out. Only in a
    * transaction, and on a query of one table without grouping or set operations.
    */
   forUpdate(options) {
