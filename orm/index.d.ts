@@ -31,7 +31,8 @@ export type Condition<V = unknown> = V | Operators<V>;
 
 /**
  * A `where` map keyed by the row's columns (every entry optional), plus optional `$or`/`$and` group
- * keys whose value is an array of nested clauses combined with `OR`/`AND`.
+ * keys whose value is an array of nested clauses combined with `OR`/`AND`. An empty `$or` matches
+ * nothing.
  */
 export type WhereClause<T> = {
   [K in keyof T]?: Condition<T[K]>;
@@ -106,6 +107,7 @@ export interface SyncResult {
 
 /** Reads. `all()` returns every matching row; `first()` one (or `null`); `count()` a number. */
 export declare class SelectBuilder<T = Row> {
+  /** Keep the rows matching this clause; a further call narrows the result (`AND`). */
   where(eq: WhereClause<T>): this;
   /** Restrict the projection (varargs or an array); pair with `.join()` to avoid name collisions. */
   columns(...cols: Array<keyof T | string | Array<keyof T | string>>): this;
@@ -117,11 +119,14 @@ export declare class SelectBuilder<T = Row> {
   groupBy(...cols: Array<keyof T | string | Array<keyof T | string>>): this;
   /** `HAVING <fragment>`; use `?` placeholders for each value in `params`. */
   having(fragment: string, params?: Param[]): this;
-  /** Combine via `UNION` (orderBy/limit/offset apply to the whole result). */
+  /** Combine via `UNION`; orderBy/limit/offset apply to the whole result, those of `other` to `other`. */
   union(other: SelectBuilder<any>): this;
   /** Combine via `UNION ALL`. */
   unionAll(other: SelectBuilder<any>): this;
-  /** Rows present in both queries (`INTERSECT`). */
+  /**
+   * Rows present in both queries (`INTERSECT`). It binds tighter than the other set operations:
+   * `a.union(b).intersect(c)` is `a` with the rows `b` and `c` share; see `c.intersect(a.union(b))`.
+   */
   intersect(other: SelectBuilder<any>): this;
   /** Rows in this query but not `other` (`EXCEPT`). */
   except(other: SelectBuilder<any>): this;
@@ -142,10 +147,14 @@ export declare class SelectBuilder<T = Row> {
   include(...names: Array<string | string[]>): this;
   all(): Promise<T[]>;
   first(): Promise<T | null>;
+  /** The number of rows of this query, without its `limit`/`offset`. */
   count(): Promise<number>;
-  /** Sum of a column (honours `where`/joins) as a number, or `null` when there are no rows. */
-  sum(column: keyof T | string): Promise<number | null>;
-  /** Arithmetic mean of a column as a number, or `null` when there are no rows. */
+  /**
+   * Sum of a column, or `null` when there are no rows: a number when a number holds it exactly, else a
+   * `bigint` for a whole sum and the decimal text for any other.
+   */
+  sum(column: keyof T | string): Promise<number | bigint | string | null>;
+  /** Arithmetic mean of a column as the nearest number, or `null` when there are no rows. */
   avg(column: keyof T | string): Promise<number | null>;
   /** Minimum of a column (typed by the server), or `null` when there are no rows. */
   min(column: keyof T | string): Promise<unknown>;
@@ -156,14 +165,24 @@ export declare class SelectBuilder<T = Row> {
 /** Insert builder; awaiting it runs the statement and resolves to the inserted row (or `null`). */
 export interface InsertBuilder<T = Row> extends Promise<T | null> {}
 
-/** Update builder; set `where()` then await to run, resolving to the updated rows. */
+/**
+ * Update builder; set `where()` then await to run, resolving to the updated rows. Without a condition
+ * it is refused, unless `all()` asks for every row.
+ */
 export interface UpdateBuilder<T = Row> extends Promise<T[]> {
   where(eq: WhereClause<T>): this;
+  /** Allow the statement to run without a condition, on every row of the table. */
+  all(): this;
 }
 
-/** Delete builder; set `where()` then await to run, resolving to the deleted rows. */
+/**
+ * Delete builder; set `where()` then await to run, resolving to the deleted rows. Without a condition
+ * it is refused, unless `all()` asks for every row.
+ */
 export interface DeleteBuilder<T = Row> extends Promise<T[]> {
   where(eq: WhereClause<T>): this;
+  /** Allow the statement to run without a condition, on every row of the table. */
+  all(): this;
 }
 
 /** A table mapping. Parameterize with the row shape: `orm.model<User>('app_user')`. */
@@ -201,7 +220,10 @@ export declare class Orm {
   model<T = Row>(table: string, columns?: Columns): Model<T>;
   /** Run a raw SQL statement (escape hatch); returns the underlying driver result. */
   raw(sql: string, params?: Param[]): Promise<QueryResult>;
-  /** Run `work` in a transaction: COMMIT on success, ROLLBACK if it throws. */
+  /**
+   * Run `work` in a transaction: COMMIT on success, ROLLBACK if it throws. Inside another transaction
+   * it is a savepoint of that one; while an unrelated one is open on the connection, it waits.
+   */
   transaction<R>(work: (tx: Orm) => Promise<R>): Promise<R>;
   close(): Promise<void>;
 }

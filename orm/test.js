@@ -216,6 +216,240 @@ async function run(name, fn) {
     assert.strictEqual(await Account.select().where({ id: 99 }).first(), null);
   });
 
+  // A table of two tenants, filled anew for each of the next tests.
+  const Entry = orm.model('entry', {
+    id: { type: 'int', primaryKey: true },
+    tenant: 'int',
+    name: 'text',
+  });
+  await Entry.createTable();
+  const refill = async () => {
+    await orm.raw('DELETE FROM entry');
+    await orm.raw("INSERT INTO entry VALUES (1, 1, 'a'), (2, 1, 'b'), (3, 2, 'c'), (4, 2, 'c')");
+  };
+  const entryIds = async () => (await Entry.select().orderBy('id').all()).map((r) => r.id);
+  const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  await run('repeated where() calls all have to hold', async () => {
+    await refill();
+    const both = await Entry.select().where({ tenant: 1 }).where({ id: { in: [1, 3] } }).all();
+    assert.deepStrictEqual(both.map((r) => r.id), [1]);
+    const grouped = await Entry.select()
+      .where({ $or: [{ id: 1 }, { id: 3 }] })
+      .where({ $or: [{ tenant: 2 }, { name: 'b' }] })
+      .all();
+    assert.deepStrictEqual(grouped.map((r) => r.id), [3]);
+
+    assert.deepStrictEqual(await Entry.delete().where({ tenant: 1 }).where({ name: 'c' }), []);
+    assert.deepStrictEqual(await Entry.update({ name: 'z' }).where({ tenant: 1 }).where({ id: 3 }), []);
+    assert.deepStrictEqual(await entryIds(), [1, 2, 3, 4]);
+  });
+
+  await run('an $or without alternatives matches nothing', async () => {
+    await refill();
+    assert.deepStrictEqual(await Entry.select().where({ $or: [] }).all(), []);
+    assert.deepStrictEqual(await Entry.delete().where({ $or: [] }), []);
+    assert.deepStrictEqual(await Entry.delete().where({ tenant: 1, $or: [] }), []);
+    for (const $or of [[{}], [{ id: 1 }, {}], [{ $and: [] }]]) {
+      await assert.rejects(async () => Entry.delete().where({ $or }), /no condition/);
+    }
+    assert.deepStrictEqual(await entryIds(), [1, 2, 3, 4]);
+    // No `$or` at all, and an empty `$and`, put no condition on the rows.
+    assert.strictEqual(await Entry.select().where({ tenant: 1, $or: undefined }).count(), 2);
+    assert.strictEqual(await Entry.select().where({ tenant: 1, $and: [] }).count(), 2);
+  });
+
+  await run('count and sum cover the rows the query returns', async () => {
+    await refill();
+    const tenants = Entry.select().distinct().columns('tenant');
+    assert.strictEqual(await tenants.count(), 2);
+    assert.strictEqual(await tenants.sum('tenant'), 3);
+    assert.strictEqual(await Entry.select().distinct().columns('name').where({ tenant: 2 }).count(), 1);
+    assert.strictEqual(await Entry.select().groupBy('tenant').count(), 2);
+    const large = Entry.select().selectRaw('name', 'count(*) AS n').groupBy('name');
+    assert.strictEqual(await large.having('count(*) >= ?', [2]).count(), 1);
+    const one = Entry.select().columns('id').where({ id: 1 });
+    const combined = one.union(Entry.select().columns('id').where({ tenant: 2 }));
+    assert.strictEqual(await combined.count(), 3);
+    assert.strictEqual(await combined.max('id'), 4);
+    // A page and the total it is a page of come from one builder.
+    assert.strictEqual(await Entry.select().orderBy('id').limit(1).offset(1).count(), 4);
+  });
+
+  await run('sum loses no digit', async () => {
+    await orm.raw('CREATE TABLE totals (n BIGINT, d NUMERIC(30, 10), f FLOAT)');
+    const Totals = orm.model('totals');
+    await orm.raw('INSERT INTO totals VALUES (9007199254740992, 12345678901234567890.1234567891, 0.5)');
+    await orm.raw('INSERT INTO totals VALUES (1, 0, 0.25)');
+    assert.strictEqual(await Totals.select().sum('n'), 9007199254740993n);
+    assert.strictEqual(await Totals.select().sum('d'), '12345678901234567890.1234567891');
+    assert.strictEqual(await Totals.select().sum('f'), 0.75);
+    // What a number holds exactly stays a number, also when the text has trailing zeros.
+    await orm.raw('DELETE FROM totals');
+    await orm.raw('INSERT INTO totals VALUES (-40, 1.10, 1), (-2, 2.20, 2)');
+    assert.strictEqual(await Totals.select().sum('n'), -42);
+    assert.strictEqual(await Totals.select().sum('d'), 3.3);
+    await orm.raw('UPDATE totals SET d = 0.0000001');
+    assert.strictEqual(await Totals.select().sum('d'), 0.0000002);
+    await orm.raw('UPDATE totals SET d = 0');
+    assert.strictEqual(await Totals.select().sum('d'), 0);
+    await orm.raw('DROP TABLE totals');
+  });
+
+  await run('a set-operation operand keeps its own clauses', async () => {
+    await refill();
+    const ids = () => Entry.select().columns('id');
+    const last = ids().where({ tenant: 2 }).orderBy('id', 'desc').limit(1);
+    const limited = await ids().where({ id: 1 }).unionAll(last).orderBy('id').all();
+    assert.deepStrictEqual(limited.map((r) => r.id), [1, 4]);
+    const skipped = await ids().where({ id: 1 }).unionAll(ids().orderBy('id').offset(3)).orderBy('id').all();
+    assert.deepStrictEqual(skipped.map((r) => r.id), [1, 4]);
+    const twoThree = ids().where({ id: 2 }).union(ids().where({ id: 3 }));
+    const nested = await ids().except(twoThree).orderBy('id').all();
+    assert.deepStrictEqual(nested.map((r) => r.id), [1, 4]);
+  });
+
+  await run('intersect binds tighter than union, and an operand is a unit', async () => {
+    await refill();
+    const id = (n) => Entry.select().columns('id').where({ id: n });
+    const chained = await id(1).union(id(2)).intersect(id(2)).orderBy('id').all();
+    assert.deepStrictEqual(chained.map((r) => r.id), [1, 2]);
+    const shared = await id(2).intersect(id(1).union(id(2))).all();
+    assert.deepStrictEqual(shared.map((r) => r.id), [2]);
+  });
+
+  await run('update and delete need a condition or all()', async () => {
+    await refill();
+    const names = async () => (await Entry.select().orderBy('id').all()).map((r) => r.name);
+    const unfiltered = [(w) => w, (w) => w.where({}), (w) => w.where(undefined), (w) => w.where({ $and: [] })];
+    for (const filter of unfiltered) {
+      await assert.rejects(async () => filter(Entry.delete()), /every row of 'entry'/);
+      await assert.rejects(async () => filter(Entry.update({ name: 'z' })), /every row of 'entry'/);
+    }
+    assert.deepStrictEqual(await names(), ['a', 'b', 'c', 'c']);
+
+    // `all()` only lifts the refusal; a condition still counts.
+    assert.strictEqual((await Entry.update({ name: 'y' }).where({ id: 1 }).all()).length, 1);
+    assert.deepStrictEqual(await names(), ['y', 'b', 'c', 'c']);
+    assert.strictEqual((await Entry.update({ name: 'z' }).all()).length, 4);
+    assert.deepStrictEqual(await names(), ['z', 'z', 'z', 'z']);
+    assert.strictEqual((await Entry.delete().all()).length, 4);
+    assert.deepStrictEqual(await names(), []);
+  });
+
+  await run('transactions started at the same time do not mix', async () => {
+    await refill();
+    const first = orm.transaction(async (tx) => {
+      await tx.model('entry').insert({ id: 10 });
+      await pause(50);
+      await Entry.insert({ id: 11 });
+    });
+    const second = orm.transaction(async () => {
+      await Entry.insert({ id: 20 });
+      throw new Error('second');
+    });
+    const third = orm.transaction(() => Entry.insert({ id: 30 }));
+    await assert.rejects(second, /second/);
+    await Promise.all([first, third]);
+    assert.deepStrictEqual(await entryIds(), [1, 2, 3, 4, 10, 11, 30]);
+  });
+
+  await run('a statement from outside does not join an open transaction', async () => {
+    await refill();
+    let started;
+    const running = new Promise((resolve) => {
+      started = resolve;
+    });
+    const failing = orm.transaction(async () => {
+      await Entry.insert({ id: 10 });
+      started();
+      await pause(50);
+      throw new Error('undo');
+    });
+    const undone = assert.rejects(failing, /undo/);
+    await running;
+    // Neither the rollback may take this row, nor may this query see the uncommitted one.
+    await Entry.insert({ id: 20 });
+    assert.deepStrictEqual(await entryIds(), [1, 2, 3, 4, 20]);
+    await undone;
+    // Two `Orm`s on one connection share its transactions too.
+    const other = new Orm(orm.conn);
+    const rolledBack = assert.rejects(
+      orm.transaction(async () => {
+        await Entry.insert({ id: 30 });
+        await pause(20);
+        throw new Error('undo');
+      })
+    );
+    await other.model('entry').insert({ id: 31 });
+    await rolledBack;
+    assert.deepStrictEqual(await entryIds(), [1, 2, 3, 4, 20, 31]);
+  });
+
+  await run('a nested transaction is part of the outer one', async () => {
+    await refill();
+    // Undone with the outer one, whether it was started from `tx` or from `orm`.
+    for (const inner of ['tx', 'orm']) {
+      await assert.rejects(
+        orm.transaction(async (tx) => {
+          await Entry.insert({ id: 10 });
+          await (inner === 'tx' ? tx : orm).transaction(() => Entry.insert({ id: 11 }));
+          throw new Error('outer');
+        }),
+        /outer/
+      );
+      assert.deepStrictEqual(await entryIds(), [1, 2, 3, 4]);
+    }
+
+    // It can fail on its own; what is around it stays.
+    const value = await orm.transaction(async (tx) => {
+      await Entry.insert({ id: 10 });
+      await assert.rejects(
+        tx.transaction(async (deeper) => {
+          await deeper.model('entry').insert({ id: 11 });
+          throw new Error('inner');
+        }),
+        /inner/
+      );
+      // A duplicate key, swallowed: the nested one must not look committed.
+      await assert.rejects(
+        tx.transaction(async () => {
+          await Entry.insert({ id: 12 });
+          await Entry.insert({ id: 1 }).then(null, () => {});
+        }),
+        /rolled back/
+      );
+      await tx.transaction((deeper) =>
+        // The outer handle still works in here.
+        deeper.transaction(() => tx.model('entry').insert({ id: 13 }))
+      );
+      return 'done';
+    });
+    assert.strictEqual(value, 'done');
+    assert.deepStrictEqual(await entryIds(), [1, 2, 3, 4, 10, 13]);
+  });
+
+  await run('nested transactions side by side end before the outer one', async () => {
+    await refill();
+    await assert.rejects(
+      orm.transaction((tx) =>
+        Promise.all([
+          tx.transaction(async () => {
+            throw new Error('fails first');
+          }),
+          tx.transaction(async () => {
+            await Entry.insert({ id: 10 });
+            await pause(20);
+            await Entry.insert({ id: 11 });
+          }),
+        ])
+      ),
+      /fails first/
+    );
+    assert.deepStrictEqual(await entryIds(), [1, 2, 3, 4]);
+    await Entry.dropTable();
+  });
+
   await run('every model type creates a column the catalog reports back', async () => {
     const types = ['int', 'bigint', 'text', 'bool', 'float', 'numeric', 'timestamp', 'date', 'time', 'uuid', 'json'];
     const All = orm.model('all_types', Object.fromEntries(types.map((type) => [`c_${type}`, type])));
