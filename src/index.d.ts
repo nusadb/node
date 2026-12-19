@@ -169,7 +169,8 @@ export declare class Connection extends EventEmitter {
   transaction<T>(work: (conn: Connection) => Promise<T>, options?: TransactionOptions): Promise<T>;
   prepare(sql: string): Promise<PreparedStatement>;
   /** Run `sql` once per parameter set, pipelined. Outside a transaction in autocommit mode the call is one
-   * transaction: when it rejects, none of the sets is applied. */
+   * transaction: when it rejects, none of the sets is applied. That transaction runs again from the
+   * first set after a write conflict or deadlock (`40001`, `40P01`), up to 50 more times. */
   executeMany(sql: string, paramSets: Param[][]): Promise<{ rowCount: number; counts: number[] }>;
   /** Bulk-load through `COPY ... FROM STDIN`; resolves to the number of rows loaded. */
   copyIn(

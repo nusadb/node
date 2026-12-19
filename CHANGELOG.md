@@ -16,6 +16,11 @@ needs `nusadb` 0.2.1.
   none of its sets is applied. Before, the sets ahead of the failing one stayed. This holds on every
   server version, also for a value that cannot be sent, and costs no extra round trip. Inside a
   transaction nothing changes.
+- That transaction of its own runs again from the first set when it loses a write conflict or a
+  deadlock (`40001`, `40P01`), as the server retried each set before: up to 50 more attempts with a
+  short random pause, the server's own budget for one statement. Only a call that brought its own
+  transaction, on a usable connection, is retried; any other error is not. `counts` are those of the
+  attempt that went through.
 
 ## 0.2.0
 

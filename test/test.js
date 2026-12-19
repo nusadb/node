@@ -778,6 +778,69 @@ test('executeMany sends many sets and applies none of them when one fails', asyn
   await conn.close();
 });
 
+// Write `id` of node_hot in an open transaction on a second connection, so a batch touching it hits a
+// write conflict (40001) at once, and commit after `ms`. Resolves, once the row is held, to
+// `{ released }`, a promise of that commit.
+async function holdRow(server, id, ms) {
+  const holder = await connect({ port: server.port, user: 'u' });
+  await holder.query('BEGIN');
+  await holder.query('UPDATE node_hot SET n = n + 1 WHERE id = $1', [id]);
+  const released = new Promise((resolve) => setTimeout(resolve, ms))
+    .then(() => holder.query('COMMIT'))
+    .finally(() => holder.close());
+  return { released };
+}
+
+test('executeMany runs again after a write conflict, but not inside a transaction', async (server) => {
+  const conn = await connect({ port: server.port, user: 'u' });
+  const update = 'UPDATE node_hot SET n = n + 10 WHERE id = $1';
+  const fresh = async (size) => {
+    await conn.query('DROP TABLE IF EXISTS node_hot');
+    await conn.query('CREATE TABLE node_hot (id INT PRIMARY KEY, n INT)');
+    await conn.executeMany('INSERT INTO node_hot VALUES ($1, 0)', Array.from({ length: size }, (_, i) => [i]));
+  };
+  const values = async () => (await conn.query('SELECT n FROM node_hot ORDER BY id')).rows.map((r) => r[0]);
+  for (const size of [3, 1100]) {
+    await fresh(size);
+    const { released } = await holdRow(server, 1, 30);
+    const { rowCount, counts } = await conn.executeMany(update, Array.from({ length: size }, (_, i) => [i]));
+    await released;
+    // The counts of the attempt that went through, once each.
+    assert.deepStrictEqual([rowCount, counts.length, new Set(counts).size], [size, size, 1], `size ${size}`);
+    const n = await values();
+    // 11, not 10: the batch saw the holder's commit, so it ran again after it (the server does not wait).
+    assert.strictEqual(n[1], 11, `size ${size}`);
+    assert.strictEqual(n.filter((v) => v === 10).length, size - 1, `size ${size}`);
+    assert.strictEqual(conn._txStatus, 'I');
+  }
+  // Inside the caller's transaction the conflict is the caller's to retry, with the whole transaction.
+  await fresh(3);
+  const inTransaction = await holdRow(server, 1, 30);
+  await assert.rejects(() => conn.transaction((tx) => tx.executeMany(update, [[0], [1], [2]])), { code: '40001' });
+  await inTransaction.released;
+  assert.deepStrictEqual(await values(), [0, 1, 0]);
+  // The retries are bounded: a row held for longer than they last fails the call, with nothing applied.
+  await fresh(3);
+  const long = await holdRow(server, 1, 3000);
+  const started = Date.now();
+  await assert.rejects(() => conn.executeMany(update, [[0], [1], [2]]), { code: '40001' });
+  assert.ok(Date.now() - started < 2500, 'gave up before the holder committed');
+  assert.strictEqual(conn._txStatus, 'I');
+  assert.deepStrictEqual(await values(), [0, 0, 0]);
+  await long.released;
+  // Any other error is not run again: the batch went out once.
+  let batches = 0;
+  const send = conn._send.bind(conn);
+  conn._send = (frame) => {
+    if (frame.includes('BEGIN')) batches += 1;
+    return send(frame);
+  };
+  await assert.rejects(() => conn.executeMany('INSERT INTO node_hot VALUES ($1, 0)', [[5], [0]]), { code: '23505' });
+  conn._send = send;
+  assert.strictEqual(batches, 1);
+  await conn.close();
+});
+
 test('transaction() commits, rolls back and takes options', async (server) => {
   const conn = await connect({ port: server.port, user: 'u' });
   await conn.query('CREATE TABLE node_txn (id INT NOT NULL)');

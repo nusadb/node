@@ -174,6 +174,14 @@ costs no extra round trip. Inside a transaction (`transaction()`, or `autocommit
 part of that transaction, and a failing set fails it, as any failed statement does. To keep every set
 that succeeds, run `query()` once per set instead.
 
+When that transaction of its own loses a write conflict or a deadlock (code `40001` or `40P01`), the
+call runs every set again from the first, as the server does for a single statement in autocommit
+mode: up to 50 more attempts, each after a short random pause (below 0.2 ms at first, doubling, at
+most 5 ms). `counts` are those of the attempt that went through. Any other error, a broken
+connection, or a call inside your transaction is not retried; there the conflict is yours to retry,
+with the whole transaction. The sets are read once into an array before the first attempt, so any
+iterable can be retried.
+
 ```js
 const { rowCount } = await conn.executeMany('INSERT INTO t VALUES ($1, $2)', [
   [1, 'a'],
