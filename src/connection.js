@@ -14,6 +14,9 @@ const { readOptions } = require('./url');
 const MAX_QUEUED = 4 * 1024 * 1024;
 // Parameter sets that executeMany() sends before it reads the answers.
 const BATCH_SETS = 500;
+// The statements that open and commit the transaction of an executeMany() that brings its own.
+const BEGIN_FRAMES = Buffer.concat([encode.parse('', 'BEGIN'), encode.bind('', '', []), encode.execute('', 0)]);
+const COMMIT_FRAMES = Buffer.concat([encode.parse('', 'COMMIT'), encode.bind('', '', []), encode.execute('', 0)]);
 const COPY_CHUNK = 64 * 1024;
 // How long a cancelled statement may take to stop before the connection is given up.
 const CANCEL_GRACE_MS = 5000;
@@ -1071,31 +1074,45 @@ class Connection extends EventEmitter {
   }
 
   /**
-   * Run one statement once per parameter set, reusing a single prepared statement — the bulk
+   * Run one statement once per parameter set, reusing a single prepared statement: the bulk
    * insert/update path. Returns `{ rowCount, counts }`: `counts[i]` is the affected-row count of the
    * i-th set, `rowCount` their sum. The sets are sent in batches, without waiting for each answer. The
-   * first failing set rejects and the sets after it do not run; the ones before it stay unless a
-   * transaction is rolled back, so use transaction() for all or nothing.
+   * first failing set rejects and the sets after it do not run. In autocommit mode outside a
+   * transaction the call is one transaction: when it rejects, none of its sets is applied. Inside a
+   * transaction it is part of that transaction, which a failing set fails, as any failed statement does.
    */
   async executeMany(sql, paramSets) {
     return this._exclusive(async () => {
       const sets = [...(paramSets || [])];
       const { name, types } = await this._prepare(sql);
       const counts = [];
+      let own = false;
       try {
         await this._beginIfNeeded();
+        // A transaction of its own makes the call all or nothing on every server version (from
+        // 0.1.0-beta.25 on, the server takes back only the failing batch). It is opened and committed
+        // by statements sent with the first and the last batch, so it costs no round trip. A failing
+        // set makes the server skip the rest of its batch, the COMMIT included.
+        own = this._options.autocommit && !this._inTxn && sets.length > 1;
         for (let from = 0; from < sets.length; from += BATCH_SETS) {
-          const frames = [];
+          const first = own && from === 0;
+          const last = own && from + BATCH_SETS >= sets.length;
+          const frames = first ? [BEGIN_FRAMES] : [];
           for (const params of sets.slice(from, from + BATCH_SETS)) {
             const encoded = (params || []).map((value, i) => encodeParam(value, types[i]));
             frames.push(encode.bind('', name, encoded), encode.execute('', 0));
           }
+          if (last) frames.push(COMMIT_FRAMES);
           frames.push(encode.sync());
           this._send(Buffer.concat(frames));
           const { results } = await this._collect();
-          for (const result of results) counts.push(affected(result.tag) || 0);
+          const mine = results.slice(first ? 1 : 0, last ? results.length - 1 : results.length);
+          for (const result of mine) counts.push(affected(result.tag) || 0);
         }
       } finally {
+        // A failed call leaves its own transaction open (failed, or before a value that could not be
+        // sent): take it back.
+        if (own && this.isOpen && this._txStatus !== 'I') await this._runControl('ROLLBACK').catch(() => {});
         if (this.isOpen) await this._closeStatement(name);
       }
       return { rowCount: counts.reduce((sum, n) => sum + n, 0), counts };

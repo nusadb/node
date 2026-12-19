@@ -168,6 +168,8 @@ export declare class Connection extends EventEmitter {
   /** Run `work` in a transaction: COMMIT when it resolves, ROLLBACK when it rejects. */
   transaction<T>(work: (conn: Connection) => Promise<T>, options?: TransactionOptions): Promise<T>;
   prepare(sql: string): Promise<PreparedStatement>;
+  /** Run `sql` once per parameter set, pipelined. Outside a transaction in autocommit mode the call is one
+   * transaction: when it rejects, none of the sets is applied. */
   executeMany(sql: string, paramSets: Param[][]): Promise<{ rowCount: number; counts: number[] }>;
   /** Bulk-load through `COPY ... FROM STDIN`; resolves to the number of rows loaded. */
   copyIn(

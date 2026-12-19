@@ -721,23 +721,60 @@ test('a prepared statement can be closed', async (server) => {
   await conn.close();
 });
 
-test('executeMany sends many sets and stops at the first failure', async (server) => {
+test('executeMany sends many sets and applies none of them when one fails', async (server) => {
   const conn = await connect({ port: server.port, user: 'u' });
   await conn.query('CREATE TABLE node_many (id INT PRIMARY KEY, t TEXT)');
+  // Count what goes out: the call's own transaction rides in its batches, with no query of its own.
+  const sent = { syncs: 0, queries: 0 };
+  const send = conn._send.bind(conn);
+  conn._send = (frame) => {
+    for (let at = 0; at < frame.length; at += frame.readUInt32BE(at + 1)) {
+      if (frame[at] === 0x59 /* Y */) sent.syncs += 1;
+      if (frame[at] === 0x51 /* Q */) sent.queries += 1;
+    }
+    return send(frame);
+  };
   const sets = Array.from({ length: 1201 }, (_, i) => [i, `0${i}`]);
   const { rowCount, counts } = await conn.executeMany('INSERT INTO node_many VALUES ($1, $2)', sets);
-  assert.deepStrictEqual([rowCount, counts.length], [1201, 1201]);
+  conn._send = send;
+  assert.deepStrictEqual([rowCount, counts.length, new Set(counts).size], [1201, 1201, 1]);
+  // Prepare (again with the declared types), three batches, close: six round trips, as without it.
+  assert.deepStrictEqual(sent, { syncs: 6, queries: 0 });
   assert.deepStrictEqual((await conn.query('SELECT t FROM node_many WHERE id = 1200')).rows, [['01200']]);
+  assert.strictEqual(conn._txStatus, 'I');
 
-  const failing = [[5000, 'a'], [5001, 'b'], [5000, 'again'], [5002, 'c']];
-  await assert.rejects(() => conn.executeMany('INSERT INTO node_many VALUES ($1, $2)', failing), { code: '23505' });
-  assert.deepStrictEqual((await conn.query('SELECT id FROM node_many WHERE id >= 5000 ORDER BY id')).rows,
-    [[5000], [5001]]);
-  // All or nothing inside a transaction.
+  // The failing set first, in the middle and last; in one batch and across several.
+  for (const size of [4, 1100]) {
+    for (const at of [0, Math.floor(size / 2), size - 1]) {
+      const failing = Array.from({ length: size }, (_, i) => [5000 + i, 'x']);
+      failing[at] = [0, 'taken'];
+      await assert.rejects(() => conn.executeMany('INSERT INTO node_many VALUES ($1, $2)', failing),
+        { code: '23505' }, `size ${size}, failing at ${at}`);
+      assert.deepStrictEqual((await conn.query('SELECT count(*) FROM node_many WHERE id >= 5000')).rows, [[0]],
+        `size ${size}, failing at ${at}`);
+      assert.strictEqual(conn._txStatus, 'I');
+    }
+  }
+  // A value that cannot be sent, in a later batch, takes back the batches already sent too.
+  const unsendable = Array.from({ length: 600 }, (_, i) => [7000 + i, 'y']);
+  unsendable[550] = [7550, new Date(Number.NaN)];
+  await assert.rejects(() => conn.executeMany('INSERT INTO node_many VALUES ($1, $2)', unsendable), /invalid Date/);
+  assert.deepStrictEqual((await conn.query('SELECT count(*) FROM node_many WHERE id >= 7000')).rows, [[0]]);
+  // The connection is back outside a transaction and goes on as before.
+  assert.deepStrictEqual(await conn.executeMany('INSERT INTO node_many VALUES ($1, $2)', [[8000, 'y']]),
+    { rowCount: 1, counts: [1] });
+  assert.deepStrictEqual((await conn.query('SELECT t FROM node_many WHERE id = 8000')).rows, [['y']]);
+  // Inside a transaction the call is part of it: a failure fails the transaction, which rolls back.
   const again = [[6000, 'a'], [6000, 'b']];
   await assert.rejects(() => conn.transaction((tx) => tx.executeMany('INSERT INTO node_many VALUES ($1, $2)', again)),
     { code: '23505' });
   assert.deepStrictEqual((await conn.query('SELECT count(*) FROM node_many WHERE id = 6000')).rows, [[0]]);
+  await conn.transaction(async (tx) => {
+    await tx.query("INSERT INTO node_many VALUES (6100, 'a')");
+    await tx.executeMany('INSERT INTO node_many VALUES ($1, $2)', [[6101, 'b'], [6102, 'c']]);
+  });
+  assert.deepStrictEqual((await conn.query('SELECT count(*) FROM node_many WHERE id >= 6100 AND id < 6200')).rows,
+    [[3]]);
   await conn.close();
 });
 

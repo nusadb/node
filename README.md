@@ -166,7 +166,13 @@ seconds, the connection is closed.
 `conn.executeMany(sql, paramSets)` runs one statement once per parameter set, reusing a single
 prepared statement. It returns `{ rowCount, counts }` (`counts[i]` is the i-th set's affected-row
 count). The sets are sent in batches without waiting for each answer. The first set that fails
-rejects, and the ones after it do not run; run it inside `transaction()` for all or nothing.
+rejects, and the ones after it do not run.
+
+In autocommit mode, outside a transaction, the call is one transaction: when it rejects, none of its
+sets is applied, the ones before the failing set included. This holds on every server version and
+costs no extra round trip. Inside a transaction (`transaction()`, or `autocommit: false`) the call is
+part of that transaction, and a failing set fails it, as any failed statement does. To keep every set
+that succeeds, run `query()` once per set instead.
 
 ```js
 const { rowCount } = await conn.executeMany('INSERT INTO t VALUES ($1, $2)', [
