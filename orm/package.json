@@ -1,6 +1,6 @@
 {
   "name": "nusadb-orm",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "A small native ORM / query builder for NusaDB, on the nusadb Node driver",
   "main": "index.js",
   "types": "index.d.ts",
@@ -27,7 +27,7 @@
     "node": ">=16"
   },
   "dependencies": {
-    "nusadb": "^0.2.0"
+    "nusadb": "^0.2.1"
   },
   "devDependencies": {
     "typescript": "^5.0.0",

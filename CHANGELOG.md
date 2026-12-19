@@ -2,6 +2,21 @@
 
 `nusadb` (the driver) and `nusadb-orm` are released together, with the same version.
 
+## 0.2.1
+
+Upgrade the driver together with a server of 0.1.0-beta.25 or later. Without it, a failing
+`executeMany()` there takes back only the sets of its own batch and keeps the batches before it.
+
+`nusadb-orm` 0.2.1 has no code change. It is released with the driver, as every version is, and now
+needs `nusadb` 0.2.1.
+
+### Behaviour that changed
+
+- `executeMany()` in autocommit mode, outside a transaction, runs as one transaction: when it rejects,
+  none of its sets is applied. Before, the sets ahead of the failing one stayed. This holds on every
+  server version, also for a value that cannot be sent, and costs no extra round trip. Inside a
+  transaction nothing changes.
+
 ## 0.2.0
 
 Upgrade from 0.1.0 is recommended: its ORM could change or lose the wrong rows, see

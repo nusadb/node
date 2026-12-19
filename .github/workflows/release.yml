@@ -32,7 +32,7 @@ jobs:
           node-version: '20'
           registry-url: 'https://registry.npmjs.org'
 
-      - name: Verify the driver version matches the tag
+      - name: Verify both package versions match the tag
         run: |
           tag="${GITHUB_REF_NAME#v}"
           pkg="$(node -p "require('./package.json').version")"
@@ -40,7 +40,19 @@ jobs:
             echo "::error::tag v$tag does not match package.json version $pkg"
             exit 1
           fi
-          echo "releasing nusadb@$pkg"
+          # The two packages are released together, with the same version, so a tag whose ORM
+          # version was not raised would skip the ORM below without saying why.
+          orm="$(node -p "require('./orm/package.json').version")"
+          if [ "$tag" != "$orm" ]; then
+            echo "::error::tag v$tag does not match orm/package.json version $orm"
+            exit 1
+          fi
+          dep="$(node -p "require('./orm/package.json').dependencies.nusadb")"
+          if [ "$dep" != "^$tag" ]; then
+            echo "::error::nusadb-orm depends on nusadb $dep, not ^$tag"
+            exit 1
+          fi
+          echo "releasing nusadb@$pkg and nusadb-orm@$orm"
 
       - name: Build the driver tarball and install the ORM against it
         run: |
